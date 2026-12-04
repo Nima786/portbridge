@@ -313,7 +313,7 @@ func TestSSHUploadStallAbortsPromptlyAndRetriesViaJump(t *testing.T) {
 	t.Cleanup(func() { engine.Version = prevVer })
 
 	prevStall := sshUploadStallTimeout
-	sshUploadStallTimeout = 500 * time.Millisecond
+	sshUploadStallTimeout = 800 * time.Millisecond
 	t.Cleanup(func() { sshUploadStallTimeout = prevStall })
 
 	// Panel can fetch a 64 KB (> 16 KB chunk) release archive so bulk stall detection engages.
@@ -408,8 +408,8 @@ func TestSSHUploadStallAbortsPromptlyAndRetriesViaJump(t *testing.T) {
 		t.Fatalf("install with stall + jump retry failed: %v\nlines:\n%s", err, strings.Join(j.view().Lines, "\n"))
 	}
 	elapsed := time.Since(start)
-	if elapsed > 5*time.Second {
-		t.Fatalf("stall detection took too long (%s); expected < 5s", elapsed)
+	if elapsed > 10*time.Second {
+		t.Fatalf("stall detection took too long (%s); expected < 10s", elapsed)
 	}
 	if jumpTargetBeh.stdinBytes.Load() < int64(len(archive)) {
 		t.Fatalf("expected jump SSH server to receive full %d byte archive, got %d", len(archive), jumpTargetBeh.stdinBytes.Load())

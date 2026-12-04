@@ -494,6 +494,18 @@ func allocLoopbackPort() (int, error) {
 }
 
 func allocPublicPort(preferred []int, used map[int]bool, fallbackStart int) (int, net.Listener, error) {
+	directLabMu.Lock()
+	mocked := labXrayMocked
+	directLabMu.Unlock()
+	if mocked {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, nil, err
+		}
+		p := ln.Addr().(*net.TCPAddr).Port
+		used[p] = true
+		return p, ln, nil
+	}
 	for _, p := range preferred {
 		if used[p] {
 			continue
