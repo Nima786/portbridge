@@ -8499,6 +8499,9 @@
       case 'cf-cdn': return 'CF CDN';
       case 'plain': return 'Plain / Baseline';
       case 'udp-mkcp': return 'UDP / mKCP';
+      case 'xhttp-dual': return 'XHTTP Dual-Path (3X-UI)';
+      case 'tls-fragment': return 'TLS Fragment (3X-UI)';
+      case 'nextgen': return 'Next-Gen (Non-3X-UI)';
       default: return cat || 'Config';
     }
   }
@@ -8553,14 +8556,19 @@
 
       const guestURL = s.guest_url || s.panel_guest_url || '';
       const subURL = s.sub_url || s.panel_sub_url || '';
+      const fragSubURL = (live && live.frag_sub_url) || s.frag_sub_url || s.panel_frag_sub_url || '';
       const qrSrc = s.guest_token ? `/lab/${encodeURIComponent(s.guest_token)}/qr.svg` : '';
 
       const metaBadges = [
         h('span', { class: 'badge badge-accent' }, s.server_addr || 'Server'),
         live && live.xray_version ? h('span', { class: 'badge' }, `Xray ${live.xray_version}`) : null,
+        live && live.singbox_version ? h('span', { class: 'badge' }, `sing-box ${live.singbox_version}`) : null,
         live && live.https_port ? h('span', { class: 'badge' }, `HTTPS :${live.https_port}`) : null,
         live && live.open_udp_ports && live.open_udp_ports.length
           ? h('span', { class: 'badge' }, `UDP (${live.open_udp_ports.length} ports)`)
+          : null,
+        live && live.port_hop_range
+          ? h('span', { class: 'badge' }, `Port-Hop ${live.port_hop_range}`)
           : null,
         dlabCertLabel(s.cert_source) ? h('span', { class: 'badge badge-ok' }, dlabCertLabel(s.cert_source)) : null,
         h('span', { class: 'badge' }, dlabFormatRemain(remSec)),
@@ -8579,6 +8587,13 @@
 
       const guestInput = h('input', { type: 'text', readonly: true, value: guestURL, 'aria-label': 'Guest test page URL' });
       const subInput = h('input', { type: 'text', readonly: true, value: subURL, 'aria-label': 'Subscription URL' });
+      const fragSubRow = fragSubURL
+        ? h('div', null,
+            h('strong', null, 'TLS Fragmentation JSON Subscription (v2rayNG · v2rayN · Hiddify)'),
+            h('div', { class: 'dlab-link-row' },
+              h('input', { type: 'text', readonly: true, value: fragSubURL, 'aria-label': 'TLS Fragment subscription URL' }),
+              h('button', { type: 'button', onclick: (ev) => copyTextWithButton(fragSubURL, ev.currentTarget, 'Copy Fragment Sub') }, 'Copy Fragment Sub')))
+        : null;
 
       const shareBox = h('div', { class: 'dlab-share-grid' },
         h('div', { class: 'dlab-share-links' },
@@ -8589,10 +8604,11 @@
               h('button', { type: 'button', class: 'primary', onclick: (ev) => copyTextWithButton(guestURL, ev.currentTarget, 'Copy Guest Link') }, 'Copy Guest Link'),
               guestURL ? h('a', { class: 'dlab-open-btn', href: guestURL, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : null)),
           h('div', null,
-            h('strong', null, 'Direct V2Ray / Xray Subscription URL (v2rayNG · Hiddify · Streisand · v2rayN)'),
+            h('strong', null, 'Direct V2Ray / Xray / Hysteria2 / TUIC Subscription URL (Hiddify · v2rayNG · Streisand · V2Box · v2rayN)'),
             h('div', { class: 'dlab-link-row' },
               subInput,
               h('button', { type: 'button', onclick: (ev) => copyTextWithButton(subURL, ev.currentTarget, 'Copy Sub Link') }, 'Copy Sub Link'))),
+          fragSubRow,
           dnsLine,
           notesBox),
         qrSrc
@@ -8619,18 +8635,21 @@
         const ipNote = (c.unique_ips && c.unique_ips.length)
           ? h('span', { class: 'meta-chip mono', title: 'Client IPs that passed traffic' }, c.unique_ips.slice(0, 3).join(', '))
           : null;
+        const isUDPPort = c.category === 'udp-mkcp' || c.protocol === 'hysteria2' || c.protocol === 'tuic';
+        const copyCfgLabel = c.category === 'tls-fragment' ? 'Copy Fragment JSON' : 'Copy URI';
+        const copyRecLabel = c.category === 'nextgen' ? 'Copy Standalone Info' : 'Copy 3X-UI Recipe';
         return h('div', { class: 'dlab-cfg-row' + cls },
           h('div', { class: 'dlab-cfg-main' },
             h('div', { class: 'dlab-cfg-top' },
               h('span', { class: pillCls }, pillTxt),
               h('strong', null, c.name),
               h('span', { class: 'meta-chip' }, dlabCategoryLabel(c.category)),
-              h('span', { class: 'meta-chip mono' }, c.category === 'udp-mkcp' ? `UDP :${c.port}` : `:${c.port}`),
+              h('span', { class: 'meta-chip mono' }, isUDPPort ? `UDP :${c.port}` : `:${c.port}`),
               ipNote),
             h('div', { class: 'dlab-cfg-recipe' }, c.recipe)),
           h('div', { class: 'dlab-cfg-actions' },
-            h('button', { type: 'button', onclick: (ev) => copyTextWithButton(c.uri, ev.currentTarget, 'Copy URI') }, 'Copy URI'),
-            h('button', { type: 'button', onclick: (ev) => copyTextWithButton(c.recipe, ev.currentTarget, 'Copy 3X-UI Recipe') }, 'Copy 3X-UI Recipe')));
+            h('button', { type: 'button', onclick: (ev) => copyTextWithButton(c.uri, ev.currentTarget, copyCfgLabel) }, copyCfgLabel),
+            h('button', { type: 'button', onclick: (ev) => copyTextWithButton(c.recipe, ev.currentTarget, copyRecLabel) }, copyRecLabel)));
       });
 
       const errNote = entry.error
@@ -8728,16 +8747,19 @@
     box.textContent = 'Inspecting server for Xray-core and free HTTPS ports…';
     try {
       const info = await api('POST', '/api/directlab/probe', { server_id: srvID });
+      const sbNote = info.singbox_found
+        ? `sing-box ${info.singbox_version || 'detected'} ready`
+        : 'sing-box auto-installs if Next-Gen checked';
       if (!info.xray_found) {
         box.className = 'dlab-probe-box is-bad small';
-        box.textContent = 'Xray-core was not found on this server (expected 3X-UI /usr/local/x-ui/bin/xray-* or /usr/local/bin/xray). Pick another server or install 3X-UI/Xray first.';
+        box.textContent = `Xray-core was not found on this server (expected 3X-UI /usr/local/x-ui/bin/xray-* or /usr/local/bin/xray). You can still run Next-Gen QUIC/AnyTLS only (${sbNote}) or install 3X-UI/Xray first.`;
         return;
       }
       box.className = 'dlab-probe-box is-ok small';
       const p443 = info.port_443_free
         ? 'Port 443 is FREE (ideal — Reality + Direct Real TLS + Decoy Website + CF CDN will all share :443!)'
         : `Port 443 is used${info.port_443_owner ? ' by ' + info.port_443_owner : ''} — lab will use free Cloudflare HTTPS port ${(info.free_cf_https && info.free_cf_https[0]) || 8443} safely without touching live services.`;
-      box.textContent = `Ready · Xray ${info.xray_version || 'detected'} found · ${p443}`;
+      box.textContent = `Ready · Xray ${info.xray_version || 'detected'} · ${sbNote} · ${p443}`;
     } catch (e) {
       box.className = 'dlab-probe-box is-bad small';
       box.textContent = e.message;
@@ -8785,16 +8807,19 @@
       $('dlab-cdn-sub').value = `cf-${suf}`;
       $('dlab-inc-direct').checked = true;
       $('dlab-inc-cdn').checked = true;
+      $('dlab-inc-fragment').checked = true;
     } else {
       zSel.value = '';
       $('dlab-direct-sub').value = '';
       $('dlab-cdn-sub').value = '';
       $('dlab-inc-direct').checked = false;
       $('dlab-inc-cdn').checked = false;
+      $('dlab-inc-fragment').checked = false;
     }
     $('dlab-inc-reality').checked = true;
     $('dlab-inc-plain').checked = true;
     $('dlab-inc-udp').checked = true;
+    $('dlab-inc-nextgen').checked = true;
     $('dlab-reality-snis').value = '';
     $('dlab-clean-cf').value = '';
 
@@ -8808,7 +8833,7 @@
   if ($('dlab-refresh')) $('dlab-refresh').addEventListener('click', () => loadDirectLabs(false));
   if ($('dlab-cancel')) $('dlab-cancel').addEventListener('click', () => $('dlab-dialog').close());
   if ($('dlab-server')) $('dlab-server').addEventListener('change', probeSelectedDlabServer);
-  for (const id of ['dlab-inc-reality', 'dlab-inc-direct', 'dlab-inc-cdn', 'dlab-inc-plain', 'dlab-inc-udp', 'dlab-cf-zone']) {
+  for (const id of ['dlab-inc-reality', 'dlab-inc-direct', 'dlab-inc-cdn', 'dlab-inc-plain', 'dlab-inc-udp', 'dlab-inc-fragment', 'dlab-inc-nextgen', 'dlab-cf-zone']) {
     if ($(id)) $(id).addEventListener('change', syncDlabDomainInputs);
   }
   for (const id of ['dlab-direct-sub', 'dlab-cdn-sub']) {
@@ -8830,6 +8855,8 @@
       const incCDN = $('dlab-inc-cdn').checked;
       const incPlain = $('dlab-inc-plain').checked;
       const incUDP = $('dlab-inc-udp').checked;
+      const incFragment = $('dlab-inc-fragment').checked;
+      const incNextGen = $('dlab-inc-nextgen').checked;
       const realitySNIs = ($('dlab-reality-snis').value || '')
         .split(/[\s,;]+/)
         .map((s) => s.trim())
@@ -8839,7 +8866,7 @@
       const cdnSub = $('dlab-cdn-sub').value.trim();
       const cleanCF = $('dlab-clean-cf').value.trim();
 
-      if (!incReality && !incDirect && !incCDN && !incPlain && !incUDP) {
+      if (!incReality && !incDirect && !incCDN && !incPlain && !incUDP && !incFragment && !incNextGen) {
         err.textContent = 'Select at least one test group.';
         return;
       }
@@ -8872,6 +8899,8 @@
           include_cdn: incCDN,
           include_plain: incPlain,
           include_udp: incUDP,
+          include_fragment: incFragment,
+          include_nextgen: incNextGen,
           reality_snis: incReality ? realitySNIs : [],
         });
         $('dlab-dialog').close();

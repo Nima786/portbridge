@@ -1440,6 +1440,7 @@ func newAgentHandler(token, confDir string, allowUpdates func() bool) *http.Serv
 			writeJSONReply(w, http.StatusBadRequest, DirectLabStatus{Error: "invalid direct lab start request"})
 			return
 		}
+		extendDeadlines(w, 2*time.Minute)
 		st, err := StartDirectLab(req, confDir)
 		if err != nil {
 			writeJSONReply(w, http.StatusUnprocessableEntity, DirectLabStatus{Error: err.Error()})
@@ -1487,7 +1488,14 @@ func newAgentHandler(token, confDir string, allowUpdates func() bool) *http.Serv
 		}
 		gt := strings.TrimSpace(r.URL.Query().Get("token"))
 		cip := strings.TrimSpace(r.URL.Query().Get("client_ip"))
-		sub, ok := GetDirectLabSub(gt, cip)
+		kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+		var sub string
+		var ok bool
+		if kind == "frag" {
+			sub, ok = GetDirectLabFragSub(gt, cip)
+		} else {
+			sub, ok = GetDirectLabSub(gt, cip)
+		}
 		if !ok {
 			writeJSONReply(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no matching direct lab session"})
 			return

@@ -71,6 +71,7 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	t.Cleanup(func() { StopDirectLab() })
 
 	var capturedCfgPath string
+	var capturedSBPath string
 	var capturedWorkDir string
 	restore := SetLabXrayStartForTest(func(_ context.Context, _ string, cfgPath string) (*exec.Cmd, error) {
 		capturedCfgPath = cfgPath
@@ -78,6 +79,11 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 		return nil, nil
 	})
 	t.Cleanup(restore)
+	restoreSB := SetLabSingBoxStartForTest(func(_ context.Context, _ string, cfgPath string) (*exec.Cmd, error) {
+		capturedSBPath = cfgPath
+		return nil, nil
+	})
+	t.Cleanup(restoreSB)
 
 	// Generate an ephemeral test cert+key pair to verify it gets written and wiped cleanly.
 	tmpCertDir := t.TempDir()
@@ -90,22 +96,24 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 
 	confDir := t.TempDir()
 	st, err := StartDirectLab(DirectLabStartRequest{
-		SessionID:      "lab_test01",
-		GuestToken:     "tok_guest_123456",
-		ServerAddr:     "203.0.113.50",
-		DirectDomain:   "dl-test.example.com",
-		CDNDomain:      "cf-test.example.com",
-		CleanCFIP:      "188.114.97.3",
-		CertPEM:        string(certBytes),
-		KeyPEM:         string(keyBytes),
-		CertSource:     "letsencrypt-dns01",
-		TTLSeconds:     1800,
-		IncludeReality: true,
-		IncludeDirect:  true,
-		IncludeCDN:     true,
-		IncludePlain:   true,
-		IncludeUDP:     true,
-		RealitySNIs:    []string{"www.speedtest.net", "dl.google.com"},
+		SessionID:       "lab_test01",
+		GuestToken:      "tok_guest_123456",
+		ServerAddr:      "203.0.113.50",
+		DirectDomain:    "dl-test.example.com",
+		CDNDomain:       "cf-test.example.com",
+		CleanCFIP:       "188.114.97.3",
+		CertPEM:         string(certBytes),
+		KeyPEM:          string(keyBytes),
+		CertSource:      "letsencrypt-dns01",
+		TTLSeconds:      1800,
+		IncludeReality:  true,
+		IncludeDirect:   true,
+		IncludeCDN:      true,
+		IncludePlain:    true,
+		IncludeUDP:      true,
+		IncludeFragment: true,
+		IncludeNextGen:  true,
+		RealitySNIs:     []string{"www.speedtest.net", "dl.google.com"},
 	}, confDir)
 	if err != nil {
 		t.Fatalf("StartDirectLab: %v", err)
@@ -113,18 +121,25 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	if !st.Active || st.SessionID != "lab_test01" {
 		t.Fatalf("unexpected status: %+v", st)
 	}
-	if len(st.Configs) < 26 {
-		t.Fatalf("expected >= 26 generated test configs across all 5 groups + XHTTP packet-up, got %d", len(st.Configs))
+	if len(st.Configs) < 37 {
+		t.Fatalf("expected >= 37 generated test configs across all 3X-UI + Dual-Path + Fragment + Next-Gen groups, got %d", len(st.Configs))
 	}
-	if len(st.OpenUDPPorts) < 5 {
-		t.Fatalf("expected >= 5 open UDP ports (4 mKCP + SS), got %v", st.OpenUDPPorts)
+	if len(st.OpenUDPPorts) < 8 {
+		t.Fatalf("expected >= 8 open UDP ports (4 mKCP + SS + 2 Hy2 + TUIC), got %v", st.OpenUDPPorts)
+	}
+	if st.PortHopRange != "31000-31099" || st.SingBoxVersion == "" {
+		t.Fatalf("expected sing-box version and port hop range, got ver=%q hop=%q", st.SingBoxVersion, st.PortHopRange)
 	}
 	if !strings.HasPrefix(st.GuestURL, "https://cf-test.example.com") || !strings.HasSuffix(st.GuestURL, "/lab/tok_guest_123456") {
 		t.Fatalf("expected GuestURL to prefer CF CDN domain, got %q", st.GuestURL)
 	}
+	if !strings.HasSuffix(st.FragSubURL, "/lab/tok_guest_123456/sub-frag") {
+		t.Fatalf("expected FragSubURL populated, got %q", st.FragSubURL)
+	}
 
 	// Verify isolated xray.json contains inbounds + anti-abuse blackhole rules +
-	// PROXY protocol passthrough + custom Reality SNIs + all 4 UDP mKCP headers.
+	// PROXY protocol passthrough + custom Reality SNIs + all 4 UDP mKCP headers +
+	// Dual-Path & Fragment client emails.
 	cfgRaw, err := os.ReadFile(capturedCfgPath)
 	if err != nil {
 		t.Fatalf("read generated xray.json: %v", err)
@@ -140,9 +155,30 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 		`"www.speedtest.net"`, `"dl.google.com"`,
 		`"network": "kcp"`, `"wireguard"`, `"dtls"`, `"wechat-video"`, `"srtp"`,
 		`"c02b-reality-xhttp-pktup"`, `"c09b-direct-tls-xhttp-pktup"`, `"c15b-cf-cdn-xhttp-pktup"`,
+		`"c24-xhttp-dual-cf-direct"`, `"c25-xhttp-dual-reality-direct"`, `"c26-xhttp-dual-cf-reality"`,
+		`"c27-frag-direct-ws"`, `"c28-frag-direct-xhttp"`, `"c29-frag-cf-ws"`, `"c30-frag-cf-xhttp"`,
 	} {
 		if !strings.Contains(cfgText, want) {
 			t.Fatalf("expected %s in generated xray.json", want)
+		}
+	}
+
+	// Verify isolated singbox.json contains Hysteria2 (std + Salamander), TUIC v5, AnyTLS, and anti-abuse reject rules.
+	sbRaw, err := os.ReadFile(capturedSBPath)
+	if err != nil {
+		t.Fatalf("read generated singbox.json: %v", err)
+	}
+	var sbParsed map[string]any
+	if err := json.Unmarshal(sbRaw, &sbParsed); err != nil {
+		t.Fatalf("generated singbox.json is invalid JSON: %v", err)
+	}
+	sbText := string(sbRaw)
+	for _, want := range []string{
+		`"hysteria2"`, `"salamander"`, `"tuic"`, `"anytls"`,
+		`"ip_is_private": true`, `"bittorrent"`, `"reject"`,
+	} {
+		if !strings.Contains(sbText, want) {
+			t.Fatalf("expected %s in generated singbox.json", want)
 		}
 	}
 
@@ -155,7 +191,7 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	}
 
 	// Record a loopback port -> real tester IP mapping (as handleLabSNIConn does for XHTTP/gRPC),
-	// then simulate Xray access.log traffic hits for Reality TCP, Direct WS, and XHTTP packet-up.
+	// then simulate Xray access.log + singbox.log traffic hits.
 	directLabMu.Lock()
 	activeLab.recordLocalPeerIP(49218, "163.53.146.21")
 	directLabMu.Unlock()
@@ -166,8 +202,13 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(capturedWorkDir, "access.log"), []byte(logEntry), 0o600); err != nil {
 		t.Fatalf("write mock access.log: %v", err)
 	}
+	sbLogEntry := "+0000 2026-12-04 18:41:00 INFO [2996926240 0ms] inbound/hysteria2[c32-hy2-salamander-hop]: inbound connection from 198.51.100.77:54321\n" +
+		"+0000 2026-12-04 18:41:00 INFO [2996926240 5ms] inbound/hysteria2[c32-hy2-salamander-hop]: [c32-hy2-salamander-hop] inbound connection to cp.cloudflare.com:443\n"
+	if err := os.WriteFile(filepath.Join(capturedWorkDir, "singbox.log"), []byte(sbLogEntry), 0o600); err != nil {
+		t.Fatalf("write mock singbox.log: %v", err)
+	}
 
-	// Test Guest Sub + Visitor Tagging
+	// Test Guest Sub + Fragment JSON Sub + Visitor Tagging
 	sub, ok := GetDirectLabSub("tok_guest_123456", "5.120.44.10")
 	if !ok || sub == "" {
 		t.Fatalf("GetDirectLabSub failed")
@@ -176,10 +217,28 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	if err != nil || !strings.Contains(string(decodedSub), "vless://") || !strings.Contains(string(decodedSub), "vmess://") || !strings.Contains(string(decodedSub), "trojan://") || !strings.Contains(string(decodedSub), "ss://") {
 		t.Fatalf("decoded subscription missing expected protocols: %v", err)
 	}
-	for _, want := range []string{"@188.114.97.3:", "mode=packet-up", "type=kcp&security=none&headerType=wireguard", "sni=www.speedtest.net"} {
+	for _, want := range []string{
+		"@188.114.97.3:", "mode=packet-up", "type=kcp&security=none&headerType=wireguard",
+		"sni=www.speedtest.net", "mode=stream-up", "downloadSettings",
+		"hy2://", "obfs=salamander", "mport=31000-31099", "tuic://", "anytls://",
+	} {
 		if !strings.Contains(string(decodedSub), want) {
 			t.Fatalf("expected %q in decoded subscription URIs", want)
 		}
+	}
+	if strings.Contains(string(decodedSub), "dialerProxy") {
+		t.Fatalf("main base64 URI subscription must not mix raw Fragment JSON lines")
+	}
+	fragJSON, ok := GetDirectLabFragSub("tok_guest_123456", "5.120.44.10")
+	if !ok || fragJSON == "" {
+		t.Fatalf("GetDirectLabFragSub failed")
+	}
+	var fragArr []map[string]any
+	if err := json.Unmarshal([]byte(fragJSON), &fragArr); err != nil || len(fragArr) != 4 {
+		t.Fatalf("expected 4 JSON profiles in sub-frag, err=%v len=%d", err, len(fragArr))
+	}
+	if !strings.Contains(fragJSON, `"tlshello"`) || !strings.Contains(fragJSON, `"dialerProxy": "fragment-out"`) {
+		t.Fatalf("expected tlshello + dialerProxy in fragment JSON subscription")
 	}
 	if _, ok := GetDirectLabSub("wrong-token", "5.120.44.10"); ok {
 		t.Fatalf("wrong guest token must be rejected")
@@ -188,7 +247,7 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 		t.Fatalf("TagDirectLabVisitor failed")
 	}
 
-	// Verify live status reflects working hits, translated XHTTP real client IP, and visitor label.
+	// Verify live status reflects Xray + sing-box working hits, translated XHTTP real IP, and visitor label.
 	live := GetDirectLabStatus()
 	working := map[string]DirectLabConfigItem{}
 	for _, c := range live.Configs {
@@ -206,14 +265,18 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	if !ok || len(pkt.UniqueIPs) != 1 || pkt.UniqueIPs[0] != "163.53.146.21" {
 		t.Fatalf("expected c02b-reality-xhttp-pktup working with resolved real IP 163.53.146.21, got %+v", pkt)
 	}
-	if len(working) != 3 {
-		t.Fatalf("expected exactly 3 working configs, got %d", len(working))
+	hy2, ok := working["c32-hy2-salamander-hop"]
+	if !ok || len(hy2.UniqueIPs) != 1 || hy2.UniqueIPs[0] != "198.51.100.77" {
+		t.Fatalf("expected c32-hy2-salamander-hop working with sing-box IP 198.51.100.77, got %+v", hy2)
 	}
-	if len(live.Visitors) != 1 || live.Visitors[0].Label != "Shiraz - MTN" || live.Visitors[0].SubFetches != 1 {
+	if len(working) != 4 {
+		t.Fatalf("expected exactly 4 working configs, got %d", len(working))
+	}
+	if len(live.Visitors) != 1 || live.Visitors[0].Label != "Shiraz - MTN" || live.Visitors[0].SubFetches != 2 {
 		t.Fatalf("unexpected visitors: %+v", live.Visitors)
 	}
 
-	// Verify Decoy Website + Guest Page via guestHandler.
+	// Verify Decoy Website + Guest Page + Fragment sub/QR via guestHandler.
 	directLabMu.Lock()
 	gh := activeLab.guestHandler()
 	directLabMu.Unlock()
@@ -225,8 +288,18 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	}
 	recGuest := httptest.NewRecorder()
 	gh.ServeHTTP(recGuest, httptest.NewRequest(http.MethodGet, "https://dl-test.example.com/lab/tok_guest_123456", nil))
-	if recGuest.Code != http.StatusOK || !strings.Contains(recGuest.Body.String(), "Direct Network Compatibility Test") {
-		t.Fatalf("guest page failed: %d", recGuest.Code)
+	if recGuest.Code != http.StatusOK || !strings.Contains(recGuest.Body.String(), "Direct Network Compatibility Test") || !strings.Contains(recGuest.Body.String(), "TLS Fragmentation Subscription") {
+		t.Fatalf("guest page missing expected content: %d", recGuest.Code)
+	}
+	recFrag := httptest.NewRecorder()
+	gh.ServeHTTP(recFrag, httptest.NewRequest(http.MethodGet, "https://dl-test.example.com/lab/tok_guest_123456/sub-frag", nil))
+	if recFrag.Code != http.StatusOK || !strings.Contains(recFrag.Body.String(), `"tlshello"`) {
+		t.Fatalf("guest /sub-frag failed: %d", recFrag.Code)
+	}
+	recFragQR := httptest.NewRecorder()
+	gh.ServeHTTP(recFragQR, httptest.NewRequest(http.MethodGet, "https://dl-test.example.com/lab/tok_guest_123456/qr-frag.svg", nil))
+	if recFragQR.Code != http.StatusOK || !strings.HasPrefix(recFragQR.Body.String(), "<svg ") {
+		t.Fatalf("guest /qr-frag.svg failed: %d", recFragQR.Code)
 	}
 
 	// StopDirectLab must wipe the entire temporary workDir (including cert.pem and key.pem!).

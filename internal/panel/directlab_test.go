@@ -289,6 +289,10 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 		return nil, nil
 	})
 	t.Cleanup(restoreXray)
+	restoreSB := agent.SetLabSingBoxStartForTest(func(_ context.Context, _, _ string) (*exec.Cmd, error) {
+		return nil, nil
+	})
+	t.Cleanup(restoreSB)
 
 	const zoneID = "zone123"
 	const zoneName = "example.com"
@@ -334,19 +338,21 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 
 	// 1. Start Direct Config Lab with Cloudflare auto-DNS + Let's Encrypt DNS-01.
 	code, resp, _ := b.do(http.MethodPost, "/api/directlab/start", map[string]any{
-		"server_id":       srv.ID,
-		"ttl_minutes":     30,
-		"cf_account_id":   "cf1",
-		"cf_zone_id":      zoneID,
-		"cf_zone_name":    zoneName,
-		"direct_sub":      "dl-aeza",
-		"cdn_sub":         "cf-aeza",
-		"include_reality": true,
-		"include_direct":  true,
-		"include_cdn":     true,
-		"include_plain":   true,
-		"include_udp":     true,
-		"reality_snis":    []string{"www.speedtest.net", "dl.google.com"},
+		"server_id":        srv.ID,
+		"ttl_minutes":      30,
+		"cf_account_id":    "cf1",
+		"cf_zone_id":       zoneID,
+		"cf_zone_name":     zoneName,
+		"direct_sub":       "dl-aeza",
+		"cdn_sub":          "cf-aeza",
+		"include_reality":  true,
+		"include_direct":   true,
+		"include_cdn":      true,
+		"include_plain":    true,
+		"include_udp":      true,
+		"include_fragment": true,
+		"include_nextgen":  true,
+		"reality_snis":     []string{"www.speedtest.net", "dl.google.com"},
 	}, nil)
 	if code != http.StatusAccepted {
 		t.Fatalf("start directlab failed: %d %+v", code, resp)
@@ -434,10 +440,34 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode guest sub: %v", err)
 	}
-	for _, want := range []string{"type=kcp&security=none&headerType=wireguard", "mode=packet-up", "sni=www.speedtest.net"} {
+	for _, want := range []string{
+		"type=kcp&security=none&headerType=wireguard", "mode=packet-up",
+		"sni=www.speedtest.net", "downloadSettings",
+		"hy2://", "obfs=salamander", "tuic://", "anytls://",
+	} {
 		if !strings.Contains(string(subPlain), want) {
 			t.Fatalf("expected %q in guest subscription", want)
 		}
+	}
+
+	respFragSub, err := anonClient.Get(ts.URL + "/lab/" + guestToken + "/sub-frag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragBody, _ := io.ReadAll(respFragSub.Body)
+	respFragSub.Body.Close()
+	if respFragSub.StatusCode != http.StatusOK || !strings.Contains(string(fragBody), `"tlshello"`) {
+		t.Fatalf("guest /sub-frag failed: %d", respFragSub.StatusCode)
+	}
+
+	respFragQR, err := anonClient.Get(ts.URL + "/lab/" + guestToken + "/qr-frag.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragQRBody, _ := io.ReadAll(respFragQR.Body)
+	respFragQR.Body.Close()
+	if respFragQR.StatusCode != http.StatusOK || !strings.HasPrefix(string(fragQRBody), "<svg ") {
+		t.Fatalf("guest /qr-frag.svg failed: %d", respFragQR.StatusCode)
 	}
 
 	respQR, err := anonClient.Get(ts.URL + "/lab/" + guestToken + "/qr.svg")

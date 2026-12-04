@@ -40,28 +40,32 @@ type DirectLabSession struct {
 	HTTPSPort    int              `json:"https_port,omitempty"`
 	GuestURL     string           `json:"guest_url,omitempty"`
 	SubURL       string           `json:"sub_url,omitempty"`
+	FragSubURL   string           `json:"frag_sub_url,omitempty"`
 	PanelGuest   string           `json:"panel_guest_url,omitempty"`
 	PanelSub     string           `json:"panel_sub_url,omitempty"`
+	PanelFragSub string           `json:"panel_frag_sub_url,omitempty"`
 	StartedAt    time.Time        `json:"started_at"`
 	ExpiresAt    time.Time        `json:"expires_at"`
 	CFRecords    []cfLabRecordRef `json:"cf_records,omitempty"`
 }
 
 type startDirectLabRequest struct {
-	ServerID       string   `json:"server_id"`
-	TTLMinutes     int      `json:"ttl_minutes"`
-	CFAccountID    string   `json:"cf_account_id"`
-	CFZoneID       string   `json:"cf_zone_id"`
-	CFZoneName     string   `json:"cf_zone_name"`
-	DirectSub      string   `json:"direct_sub"`
-	CDNSub         string   `json:"cdn_sub"`
-	CleanCFIP      string   `json:"clean_cf_ip"`
-	IncludeReality bool     `json:"include_reality"`
-	IncludeDirect  bool     `json:"include_direct"`
-	IncludeCDN     bool     `json:"include_cdn"`
-	IncludePlain   bool     `json:"include_plain"`
-	IncludeUDP     bool     `json:"include_udp"`
-	RealitySNIs    []string `json:"reality_snis,omitempty"`
+	ServerID        string   `json:"server_id"`
+	TTLMinutes      int      `json:"ttl_minutes"`
+	CFAccountID     string   `json:"cf_account_id"`
+	CFZoneID        string   `json:"cf_zone_id"`
+	CFZoneName      string   `json:"cf_zone_name"`
+	DirectSub       string   `json:"direct_sub"`
+	CDNSub          string   `json:"cdn_sub"`
+	CleanCFIP       string   `json:"clean_cf_ip"`
+	IncludeReality  bool     `json:"include_reality"`
+	IncludeDirect   bool     `json:"include_direct"`
+	IncludeCDN      bool     `json:"include_cdn"`
+	IncludePlain    bool     `json:"include_plain"`
+	IncludeUDP      bool     `json:"include_udp"`
+	IncludeFragment bool     `json:"include_fragment"`
+	IncludeNextGen  bool     `json:"include_nextgen"`
+	RealitySNIs     []string `json:"reality_snis,omitempty"`
 }
 
 func buildLabFQDN(raw, zoneName string) (string, error) {
@@ -272,7 +276,7 @@ func (p *Panel) handleStartDirectLab(w http.ResponseWriter, r *http.Request, _ a
 		writeErr(w, http.StatusBadRequest, "Enter a Cloudflare CDN subdomain (or uncheck Cloudflare CDN).")
 		return
 	}
-	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP {
+	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP && !req.IncludeFragment && !req.IncludeNextGen {
 		writeErr(w, http.StatusBadRequest, "Select at least one protocol group to test.")
 		return
 	}
@@ -338,10 +342,20 @@ func (p *Panel) runStartDirectLab(
 	if err := json.Unmarshal(body, &probe); err != nil {
 		return "", errors.New("could not read lab probe response from server")
 	}
-	if !probe.XrayFound {
+	needXray := req.IncludeReality || req.IncludeDirect || req.IncludeCDN || req.IncludePlain || req.IncludeUDP || req.IncludeFragment
+	if needXray && !probe.XrayFound {
 		return "", fmt.Errorf("xray-core was not found on %s (expected 3X-UI /usr/local/x-ui/bin/xray-* or /usr/local/bin/xray)", srvName)
 	}
-	j.say("Found Xray %s on %s.", probe.XrayVersion, srvName)
+	if probe.XrayFound {
+		j.say("Found Xray %s on %s.", probe.XrayVersion, srvName)
+	}
+	if req.IncludeNextGen {
+		if probe.SingBoxFound {
+			j.say("Found sing-box %s on %s (ready for Hysteria2, TUIC v5 & AnyTLS).", probe.SingBoxVersion, srvName)
+		} else {
+			j.say("sing-box not cached yet on %s — agent will download it automatically for Hysteria2/TUIC/AnyTLS.", srvName)
+		}
+	}
 
 	// 2. Stop and clean up any previous Direct Lab session on this same server first.
 	for _, old := range p.store.get().DirectLabs {
@@ -420,22 +434,24 @@ func (p *Panel) runStartDirectLab(
 	sessionID := "lab_" + newID(6)
 	guestToken := newID(16)
 	startReq := agent.DirectLabStartRequest{
-		SessionID:      sessionID,
-		GuestToken:     guestToken,
-		ServerAddr:     srvAddr,
-		DirectDomain:   directFQDN,
-		CDNDomain:      cdnFQDN,
-		CleanCFIP:      req.CleanCFIP,
-		CertPEM:        certPEM,
-		KeyPEM:         keyPEM,
-		CertSource:     certSource,
-		TTLSeconds:     req.TTLMinutes * 60,
-		IncludeReality: req.IncludeReality,
-		IncludeDirect:  req.IncludeDirect,
-		IncludeCDN:     req.IncludeCDN,
-		IncludePlain:   req.IncludePlain,
-		IncludeUDP:     req.IncludeUDP,
-		RealitySNIs:    req.RealitySNIs,
+		SessionID:       sessionID,
+		GuestToken:      guestToken,
+		ServerAddr:      srvAddr,
+		DirectDomain:    directFQDN,
+		CDNDomain:       cdnFQDN,
+		CleanCFIP:       req.CleanCFIP,
+		CertPEM:         certPEM,
+		KeyPEM:          keyPEM,
+		CertSource:      certSource,
+		TTLSeconds:      req.TTLMinutes * 60,
+		IncludeReality:  req.IncludeReality,
+		IncludeDirect:   req.IncludeDirect,
+		IncludeCDN:      req.IncludeCDN,
+		IncludePlain:    req.IncludePlain,
+		IncludeUDP:      req.IncludeUDP,
+		IncludeFragment: req.IncludeFragment,
+		IncludeNextGen:  req.IncludeNextGen,
+		RealitySNIs:     req.RealitySNIs,
 	}
 	j.say("Starting isolated Direct Config Lab on %s (expires in %d min)...", srvName, req.TTLMinutes)
 	var live agent.DirectLabStatus
@@ -451,16 +467,23 @@ func (p *Panel) runStartDirectLab(
 	}
 
 	panelOrigin := p.panelBaseOrigin()
-	var panelGuest, panelSub string
+	var panelGuest, panelSub, panelFragSub string
 	if panelOrigin != "" {
 		panelGuest = panelOrigin + "/lab/" + guestToken
 		panelSub = panelGuest + "/sub"
+		if live.FragSubURL != "" || req.IncludeFragment {
+			panelFragSub = panelGuest + "/sub-frag"
+		}
 	}
 	guestURL := live.GuestURL
 	subURL := live.SubURL
+	fragSubURL := live.FragSubURL
 	if guestURL == "" {
 		guestURL = panelGuest
 		subURL = panelSub
+		if fragSubURL == "" {
+			fragSubURL = panelFragSub
+		}
 	}
 
 	now := time.Now().UTC()
@@ -477,8 +500,10 @@ func (p *Panel) runStartDirectLab(
 		HTTPSPort:    live.HTTPSPort,
 		GuestURL:     guestURL,
 		SubURL:       subURL,
+		FragSubURL:   fragSubURL,
 		PanelGuest:   panelGuest,
 		PanelSub:     panelSub,
+		PanelFragSub: panelFragSub,
 		StartedAt:    now,
 		ExpiresAt:    now.Add(time.Duration(req.TTLMinutes) * time.Minute),
 		CFRecords:    cfRefs,
@@ -669,13 +694,21 @@ func (p *Panel) handlePublicDirectLab(w http.ResponseWriter, r *http.Request) {
 		}
 		agent.RenderGuestLabPage(w, live, subURL, clientIP, r.URL.Query().Get("saved") == "1", basePrefix)
 
-	case "sub":
+	case "sub", "sub-frag":
+		isFrag := subPath == "sub-frag"
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		q := "/api/directlab/sub?token=" + url.QueryEscape(token) + "&client_ip=" + url.QueryEscape(clientIP)
+		if isFrag {
+			q += "&kind=frag"
+		}
 		stCode, body, err := p.callServer(ctx, sess.ServerID, http.MethodGet, q, nil, overviewLimit)
 		cancel()
-		if err != nil || stCode != http.StatusOK {
+		if err != nil || (stCode != http.StatusOK && stCode != http.StatusNotFound) {
 			http.Error(w, "Subscription temporarily unavailable.", http.StatusBadGateway)
+			return
+		}
+		if stCode == http.StatusNotFound {
+			http.NotFound(w, r)
 			return
 		}
 		var rep struct {
@@ -686,16 +719,32 @@ func (p *Panel) handlePublicDirectLab(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Subscription expired.", http.StatusNotFound)
 			return
 		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if isFrag {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		} else {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
-		titleB64 := base64.StdEncoding.EncodeToString([]byte("Direct-Lab-" + sess.ServerName))
+		profTitle := "Direct-Lab-" + sess.ServerName
+		if isFrag {
+			profTitle = "Direct-Lab-Fragment-" + sess.ServerName
+		}
+		titleB64 := base64.StdEncoding.EncodeToString([]byte(profTitle))
 		w.Header().Set("Profile-Title", "base64:"+titleB64)
 		w.Header().Set("Profile-Update-Interval", "1")
 		_, _ = io.WriteString(w, rep.Sub)
 
-	case "qr.svg":
-		svg, err := agent.GenerateQRSVG(subURL)
+	case "qr.svg", "qr-frag.svg":
+		targetURL := subURL
+		if subPath == "qr-frag.svg" {
+			if sess.FragSubURL != "" {
+				targetURL = sess.FragSubURL
+			} else {
+				targetURL = "https://" + r.Host + basePrefix + "/sub-frag"
+			}
+		}
+		svg, err := agent.GenerateQRSVG(targetURL)
 		if err != nil {
 			http.Error(w, "qr generation failed", http.StatusInternalServerError)
 			return

@@ -57,36 +57,41 @@ var defaultLabRealitySNIs = []string{
 // DirectLabProbeInfo reports whether this server can host an isolated Direct
 // Config Lab right now (Xray availability, version, and free ports).
 type DirectLabProbeInfo struct {
-	OK            bool   `json:"ok"`
-	XrayFound     bool   `json:"xray_found"`
-	XrayPath      string `json:"xray_path,omitempty"`
-	XrayVersion   string `json:"xray_version,omitempty"`
-	Port443Free   bool   `json:"port_443_free"`
-	Port443Owner  string `json:"port_443_owner,omitempty"`
-	Port80Free    bool   `json:"port_80_free"`
-	FreeCFHTTPS   []int  `json:"free_cf_https,omitempty"`
-	FreeCFHTTP    []int  `json:"free_cf_http,omitempty"`
-	ActiveSession string `json:"active_session,omitempty"`
+	OK             bool   `json:"ok"`
+	XrayFound      bool   `json:"xray_found"`
+	XrayPath       string `json:"xray_path,omitempty"`
+	XrayVersion    string `json:"xray_version,omitempty"`
+	SingBoxFound   bool   `json:"singbox_found"`
+	SingBoxPath    string `json:"singbox_path,omitempty"`
+	SingBoxVersion string `json:"singbox_version,omitempty"`
+	Port443Free    bool   `json:"port_443_free"`
+	Port443Owner   string `json:"port_443_owner,omitempty"`
+	Port80Free     bool   `json:"port_80_free"`
+	FreeCFHTTPS    []int  `json:"free_cf_https,omitempty"`
+	FreeCFHTTP     []int  `json:"free_cf_http,omitempty"`
+	ActiveSession  string `json:"active_session,omitempty"`
 }
 
 // DirectLabStartRequest configures a new isolated Direct Config Lab session.
 type DirectLabStartRequest struct {
-	SessionID      string   `json:"session_id"`
-	GuestToken     string   `json:"guest_token"`
-	ServerAddr     string   `json:"server_addr"`
-	DirectDomain   string   `json:"direct_domain,omitempty"`
-	CDNDomain      string   `json:"cdn_domain,omitempty"`
-	CleanCFIP      string   `json:"clean_cf_ip,omitempty"`
-	CertPEM        string   `json:"cert_pem,omitempty"`
-	KeyPEM         string   `json:"key_pem,omitempty"`
-	CertSource     string   `json:"cert_source,omitempty"`
-	TTLSeconds     int      `json:"ttl_seconds"`
-	IncludeReality bool     `json:"include_reality"`
-	IncludeDirect  bool     `json:"include_direct"`
-	IncludeCDN     bool     `json:"include_cdn"`
-	IncludePlain   bool     `json:"include_plain"`
-	IncludeUDP     bool     `json:"include_udp"`
-	RealitySNIs    []string `json:"reality_snis,omitempty"`
+	SessionID       string   `json:"session_id"`
+	GuestToken      string   `json:"guest_token"`
+	ServerAddr      string   `json:"server_addr"`
+	DirectDomain    string   `json:"direct_domain,omitempty"`
+	CDNDomain       string   `json:"cdn_domain,omitempty"`
+	CleanCFIP       string   `json:"clean_cf_ip,omitempty"`
+	CertPEM         string   `json:"cert_pem,omitempty"`
+	KeyPEM          string   `json:"key_pem,omitempty"`
+	CertSource      string   `json:"cert_source,omitempty"`
+	TTLSeconds      int      `json:"ttl_seconds"`
+	IncludeReality  bool     `json:"include_reality"`
+	IncludeDirect   bool     `json:"include_direct"`
+	IncludeCDN      bool     `json:"include_cdn"`
+	IncludePlain    bool     `json:"include_plain"`
+	IncludeUDP      bool     `json:"include_udp"`
+	IncludeFragment bool     `json:"include_fragment"`
+	IncludeNextGen  bool     `json:"include_nextgen"`
+	RealitySNIs     []string `json:"reality_snis,omitempty"`
 }
 
 // DirectLabConfigItem describes one generated test config and its live hits.
@@ -121,28 +126,37 @@ type DirectLabVisitor struct {
 
 // DirectLabStatus is the live snapshot returned by GET /api/directlab/status.
 type DirectLabStatus struct {
-	Active       bool                  `json:"active"`
-	SessionID    string                `json:"session_id,omitempty"`
-	GuestToken   string                `json:"guest_token,omitempty"`
-	StartedAt    string                `json:"started_at,omitempty"`
-	ExpiresAt    string                `json:"expires_at,omitempty"`
-	RemainingSec int                   `json:"remaining_sec,omitempty"`
-	XrayPath     string                `json:"xray_path,omitempty"`
-	XrayVersion  string                `json:"xray_version,omitempty"`
-	HTTPSPort    int                   `json:"https_port,omitempty"`
-	HTTPPort     int                   `json:"http_port,omitempty"`
-	OpenPorts    []int                 `json:"open_ports,omitempty"`
-	OpenUDPPorts []int                 `json:"open_udp_ports,omitempty"`
-	DirectDomain string                `json:"direct_domain,omitempty"`
-	CDNDomain    string                `json:"cdn_domain,omitempty"`
-	CleanCFIP    string                `json:"clean_cf_ip,omitempty"`
-	CertSource   string                `json:"cert_source,omitempty"`
-	GuestURL     string                `json:"guest_url,omitempty"`
-	SubURL       string                `json:"sub_url,omitempty"`
-	Notes        []string              `json:"notes,omitempty"`
-	Configs      []DirectLabConfigItem `json:"configs,omitempty"`
-	Visitors     []DirectLabVisitor    `json:"visitors,omitempty"`
-	Error        string                `json:"error,omitempty"`
+	Active         bool                  `json:"active"`
+	SessionID      string                `json:"session_id,omitempty"`
+	GuestToken     string                `json:"guest_token,omitempty"`
+	StartedAt      string                `json:"started_at,omitempty"`
+	ExpiresAt      string                `json:"expires_at,omitempty"`
+	RemainingSec   int                   `json:"remaining_sec,omitempty"`
+	XrayPath       string                `json:"xray_path,omitempty"`
+	XrayVersion    string                `json:"xray_version,omitempty"`
+	SingBoxVersion string                `json:"singbox_version,omitempty"`
+	HTTPSPort      int                   `json:"https_port,omitempty"`
+	HTTPPort       int                   `json:"http_port,omitempty"`
+	OpenPorts      []int                 `json:"open_ports,omitempty"`
+	OpenUDPPorts   []int                 `json:"open_udp_ports,omitempty"`
+	PortHopRange   string                `json:"port_hop_range,omitempty"`
+	DirectDomain   string                `json:"direct_domain,omitempty"`
+	CDNDomain      string                `json:"cdn_domain,omitempty"`
+	CleanCFIP      string                `json:"clean_cf_ip,omitempty"`
+	CertSource     string                `json:"cert_source,omitempty"`
+	GuestURL       string                `json:"guest_url,omitempty"`
+	SubURL         string                `json:"sub_url,omitempty"`
+	FragSubURL     string                `json:"frag_sub_url,omitempty"`
+	Notes          []string              `json:"notes,omitempty"`
+	Configs        []DirectLabConfigItem `json:"configs,omitempty"`
+	Visitors       []DirectLabVisitor    `json:"visitors,omitempty"`
+	Error          string                `json:"error,omitempty"`
+}
+
+type labLogStat struct {
+	hits    int64
+	ips     []string
+	lastHit string
 }
 
 type labConfigRuntime struct {
@@ -157,42 +171,48 @@ type labSNITarget struct {
 }
 
 type directLabInstance struct {
-	mu           sync.Mutex
-	confDir      string
-	sessionID    string
-	guestToken   string
-	workDir      string
-	accessLog    string
-	startedAt    time.Time
-	expiresAt    time.Time
-	xrayPath     string
-	xrayVersion  string
-	httpsPort    int
-	httpPort     int
-	openPorts    []int
-	openUDPPorts []int
-	directDomain string
-	cdnDomain    string
-	cleanCFIP    string
-	certSource   string
-	guestURL     string
-	subURL       string
-	notes        []string
-	configs      []*labConfigRuntime
-	byID         map[string]*labConfigRuntime
-	subText      string // base64-encoded subscription payload
-	rawURIs      []string
-	visitors     map[string]*DirectLabVisitor
+	mu             sync.Mutex
+	confDir        string
+	sessionID      string
+	guestToken     string
+	workDir        string
+	accessLog      string
+	singboxLog     string
+	startedAt      time.Time
+	expiresAt      time.Time
+	xrayPath       string
+	xrayVersion    string
+	singboxVersion string
+	httpsPort      int
+	httpPort       int
+	openPorts      []int
+	openUDPPorts   []int
+	portHopRange   string
+	directDomain   string
+	cdnDomain      string
+	cleanCFIP      string
+	certSource     string
+	guestURL       string
+	subURL         string
+	fragSubURL     string
+	notes          []string
+	configs        []*labConfigRuntime
+	byID           map[string]*labConfigRuntime
+	subText        string // base64-encoded main subscription payload (URI lines)
+	fragSubJSON    string // JSON array of client-side TLS Fragment profiles
+	rawURIs        []string
+	visitors       map[string]*DirectLabVisitor
 
 	peerMu          sync.Mutex
 	peerByLocalPort map[int]string
 
-	cancel    context.CancelFunc
-	timer     *time.Timer
-	listeners []net.Listener
-	guestSrv  *http.Server
-	xrayCmd   *exec.Cmd
-	stopped   bool
+	cancel     context.CancelFunc
+	timer      *time.Timer
+	listeners  []net.Listener
+	guestSrv   *http.Server
+	xrayCmd    *exec.Cmd
+	singboxCmd *exec.Cmd
+	stopped    bool
 }
 
 var (
@@ -347,8 +367,10 @@ func xraySupportsHTTPUpgradeProxyProto(ver string) bool {
 
 func probeDirectLab(confDir string) DirectLabProbeInfo {
 	bin, ver := FindXrayBinary()
+	sbBin, sbVer := FindSingBoxBinary()
 	directLabMu.Lock()
 	mocked := labXrayMocked
+	sbMocked := labSingBoxMocked
 	var actSess string
 	if activeLab != nil && !activeLab.stopped {
 		actSess = activeLab.sessionID
@@ -358,14 +380,21 @@ func probeDirectLab(confDir string) DirectLabProbeInfo {
 		bin = "xray"
 		ver = "25.1.1"
 	}
+	if sbBin == "" && sbMocked {
+		sbBin = "sing-box"
+		sbVer = singBoxFallbackVersion
+	}
 	info := DirectLabProbeInfo{
-		OK:            true,
-		XrayFound:     bin != "",
-		XrayPath:      bin,
-		XrayVersion:   ver,
-		Port443Free:   portFreeTCP(443),
-		Port80Free:    portFreeTCP(80),
-		ActiveSession: actSess,
+		OK:             true,
+		XrayFound:      bin != "",
+		XrayPath:       bin,
+		XrayVersion:    ver,
+		SingBoxFound:   sbBin != "",
+		SingBoxPath:    sbBin,
+		SingBoxVersion: sbVer,
+		Port443Free:    portFreeTCP(443),
+		Port80Free:     portFreeTCP(80),
+		ActiveSession:  actSess,
 	}
 	if !info.Port443Free {
 		info.Port443Owner = hostFor(confDir).ListenOwner(443)
@@ -435,21 +464,41 @@ func labFirewallSweepAll(confDir string) {
 }
 
 func labFirewallDeleteMatching(confDir, substr string) {
+	tables := []struct {
+		table string
+		chain string
+	}{
+		{table: "", chain: "INPUT"},
+		{table: "nat", chain: "PREROUTING"},
+	}
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			continue
 		}
-		out, err := hostRun(bin, "-w", "5", "-S", "INPUT")
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(out, "\n") {
-			if !strings.Contains(line, substr) || !strings.HasPrefix(line, "-A INPUT ") {
+		for _, tc := range tables {
+			listArgs := []string{"-w", "5"}
+			if tc.table != "" {
+				listArgs = append(listArgs, "-t", tc.table)
+			}
+			listArgs = append(listArgs, "-S", tc.chain)
+			out, err := hostRun(bin, listArgs...)
+			if err != nil {
 				continue
 			}
-			fields := splitShellLike(strings.TrimPrefix(line, "-A INPUT "))
-			args := append([]string{"-w", "5", "-D", "INPUT"}, fields...)
-			_, _ = hostRun(bin, args...)
+			prefix := "-A " + tc.chain + " "
+			for _, line := range strings.Split(out, "\n") {
+				if !strings.Contains(line, substr) || !strings.HasPrefix(line, prefix) {
+					continue
+				}
+				fields := splitShellLike(strings.TrimPrefix(line, prefix))
+				delArgs := []string{"-w", "5"}
+				if tc.table != "" {
+					delArgs = append(delArgs, "-t", tc.table)
+				}
+				delArgs = append(delArgs, "-D", tc.chain)
+				delArgs = append(delArgs, fields...)
+				_, _ = hostRun(bin, delArgs...)
+			}
 		}
 	}
 }
@@ -655,15 +704,17 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	if req.TTLSeconds > 86400 {
 		req.TTLSeconds = 86400
 	}
-	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP {
+	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP && !req.IncludeFragment && !req.IncludeNextGen {
 		req.IncludeReality = true
 		req.IncludePlain = true
 		req.IncludeUDP = true
 		if req.DirectDomain != "" {
 			req.IncludeDirect = true
+			req.IncludeFragment = true
 		}
 		if req.CDNDomain != "" {
 			req.IncludeCDN = true
+			req.IncludeFragment = true
 		}
 	}
 	if req.IncludeDirect && req.DirectDomain == "" {
@@ -672,7 +723,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	if req.IncludeCDN && req.CDNDomain == "" {
 		req.IncludeCDN = false
 	}
-	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP {
+	if req.IncludeFragment && !req.IncludeDirect && !req.IncludeCDN {
+		req.IncludeFragment = false
+	}
+	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP && !req.IncludeNextGen {
 		return empty, errors.New("select at least one test group to run")
 	}
 
@@ -687,8 +741,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		}
 	}
 
+	needXray := req.IncludeReality || req.IncludeDirect || req.IncludeCDN || req.IncludePlain || req.IncludeUDP || req.IncludeFragment
 	xrayBin, xrayVer := FindXrayBinary()
-	if xrayBin == "" {
+	if needXray && xrayBin == "" {
 		// Allow tests with overridden labXrayStart to proceed even without host xray binary.
 		if _, isReal := hostFor(confDir).(systemHost); isReal {
 			return empty, errors.New("xray-core was not found on this server (expected 3X-UI /usr/local/x-ui/bin/xray-* or /usr/local/bin/xray)")
@@ -913,6 +968,27 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	grpcRoutes := map[string]*labSNITarget{}
 	altRoutes := map[string]*labSNITarget{}
 
+	// References to shared Xray inbound settings maps so XHTTP Dual-Path and
+	// Client-Side TLS Fragmentation can register dedicated UUIDs on existing
+	// inbounds without opening any extra ports.
+	var (
+		realityPubKey     string
+		realitySID        string
+		realityXHSettings map[string]any
+		directXHSettings  map[string]any
+		cdnXHSettings     map[string]any
+		directWSSettings  map[string]any
+		cdnWSSettings     map[string]any
+	)
+	appendInboundClient := func(settings map[string]any, uuid, email string) {
+		if settings == nil {
+			return
+		}
+		if cur, ok := settings["clients"].([]map[string]any); ok {
+			settings["clients"] = append(cur, map[string]any{"id": uuid, "email": email})
+		}
+	}
+
 	addrHost := req.ServerAddr
 	if ip := net.ParseIP(addrHost); ip != nil && ip.To4() == nil {
 		addrHost = "[" + addrHost + "]"
@@ -926,6 +1002,8 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			return empty, fmt.Errorf("generating Reality keypair: %w", err)
 		}
 		sid := labRandHex(4)
+		realityPubKey = pubKey
+		realitySID = sid
 
 		// 1. Reality TCP Vision on primary HTTPS port
 		pRTCP, err := allocLoopbackPort()
@@ -1031,12 +1109,14 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			} else {
 				ss["splithttpSettings"] = map[string]any{"path": xhttpPath}
 			}
+			rxhSettings := map[string]any{"clients": rxhClients, "decryption": "none"}
+			realityXHSettings = rxhSettings
 			inbounds = append(inbounds, map[string]any{
 				"tag":            cRXH.item.ID,
 				"listen":         "127.0.0.1",
 				"port":           pRXH,
 				"protocol":       "vless",
-				"settings":       map[string]any{"clients": rxhClients, "decryption": "none"},
+				"settings":       rxhSettings,
 				"streamSettings": ss,
 			})
 			primaryRoutes[snis[1]] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pRXH), hits: rxhHits}
@@ -1268,6 +1348,12 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			huFallback["xver"] = 1
 			huSettings["acceptProxyProtocol"] = true
 		}
+		wsSettingsMap := map[string]any{"clients": []map[string]any{{"id": uWS, "email": cWS.item.ID}}, "decryption": "none"}
+		if isCDN {
+			cdnWSSettings = wsSettingsMap
+		} else {
+			directWSSettings = wsSettingsMap
+		}
 		inbounds = append(inbounds,
 			map[string]any{
 				"tag":      cat + "-tls-hub",
@@ -1300,7 +1386,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"listen":         "127.0.0.1",
 				"port":           pWS,
 				"protocol":       "vless",
-				"settings":       map[string]any{"clients": []map[string]any{{"id": uWS, "email": cWS.item.ID}}, "decryption": "none"},
+				"settings":       wsSettingsMap,
 				"streamSettings": map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": wsPath, "acceptProxyProtocol": true}},
 			},
 			map[string]any{
@@ -1380,12 +1466,18 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			} else {
 				ss["splithttpSettings"] = map[string]any{"path": xhttpPath}
 			}
+			xhSettingsMap := map[string]any{"clients": xhClients, "decryption": "none"}
+			if isCDN {
+				cdnXHSettings = xhSettingsMap
+			} else {
+				directXHSettings = xhSettingsMap
+			}
 			inbounds = append(inbounds, map[string]any{
 				"tag":            cXH.item.ID,
 				"listen":         "127.0.0.1",
 				"port":           pXH,
 				"protocol":       "vless",
-				"settings":       map[string]any{"clients": xhClients, "decryption": "none"},
+				"settings":       xhSettingsMap,
 				"streamSettings": ss,
 			})
 			xhttpRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pXH), hits: xhHits}
@@ -1675,69 +1767,341 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		}
 	}
 
-	// Build complete isolated xray.json with anti-abuse routing (blocks private IPs & BitTorrent).
-	xrayCfg := map[string]any{
-		"log": map[string]any{
-			"loglevel": "info",
-			"access":   accessLogPath,
-		},
-		"inbounds": inbounds,
-		"outbounds": []map[string]any{
-			{"tag": "direct", "protocol": "freedom"},
-			{"tag": "block", "protocol": "blackhole"},
-		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"rules": []map[string]any{
-				{
-					"type":        "field",
-					"ip":          []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7"},
-					"outboundTag": "block",
-				},
-				{
-					"type":        "field",
-					"protocol":    []string{"bittorrent"},
-					"outboundTag": "block",
-				},
-			},
-		},
+	// ---- Group F: XHTTP Asymmetric Dual-Path (downloadSettings · 3X-UI Compatible) ----
+	cfConnectPlain := req.CDNDomain
+	if req.CleanCFIP != "" {
+		cfConnectPlain = labCleanHostAddr(req.CleanCFIP)
 	}
-	xrayCfgPath := filepath.Join(workDir, "xray.json")
-	cfgBytes, err := json.MarshalIndent(xrayCfg, "", "  ")
-	if err != nil {
-		return empty, err
+	directSelfSigned := certSource == "self-signed"
+	if xhttpNet == "xhttp" {
+		makeDirectDownSettings := func() map[string]any {
+			tlsSet := map[string]any{
+				"serverName":  req.DirectDomain,
+				"fingerprint": "chrome",
+				"alpn":        []string{"h2", "http/1.1"},
+			}
+			if directSelfSigned {
+				tlsSet["allowInsecure"] = true
+			}
+			return map[string]any{
+				"address":     req.DirectDomain,
+				"port":        xhttpPort,
+				"network":     "xhttp",
+				"security":    "tls",
+				"tlsSettings": tlsSet,
+				"xhttpSettings": map[string]any{
+					"path": xhttpPath,
+					"host": req.DirectDomain,
+					"mode": "stream-down",
+				},
+			}
+		}
+		makeRealityDownSettings := func() map[string]any {
+			return map[string]any{
+				"address":  labCleanHostAddr(req.ServerAddr),
+				"port":     httpsPort,
+				"network":  "xhttp",
+				"security": "reality",
+				"realitySettings": map[string]any{
+					"serverName":  snis[1],
+					"fingerprint": "chrome",
+					"publicKey":   realityPubKey,
+					"shortId":     realitySID,
+				},
+				"xhttpSettings": map[string]any{
+					"path": xhttpPath,
+					"mode": "stream-down",
+				},
+			}
+		}
+
+		// 24. Upload via CF CDN XHTTP -> Download via Direct Real TLS XHTTP
+		if cdnXHSettings != nil && directXHSettings != nil {
+			uDual := labNewUUID()
+			dName := fmt.Sprintf("24-DualPath-CF-Up-Direct-Down-%d", xhttpPort)
+			cDual := addCfg(DirectLabConfigItem{
+				ID:        "c24-xhttp-dual-cf-direct",
+				Name:      dName,
+				Category:  "xhttp-dual",
+				Protocol:  "vless",
+				Transport: "xhttp-dual",
+				Security:  "tls",
+				Port:      xhttpPort,
+				SNI:       req.CDNDomain + " / " + req.DirectDomain,
+				Path:      xhttpPath,
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path · Upload CF CDN (%s:%d, stream-up) -> Download Direct TLS (%s:%d, stream-down) · Path %s", req.CDNDomain, xhttpPort, req.DirectDomain, xhttpPort, xhttpPath),
+				URI:       buildXHTTPDualPathURI(uDual, cfConnectPlain, xhttpPort, "tls", req.CDNDomain, xhttpPath, "", "", false, makeDirectDownSettings(), dName),
+			})
+			appendInboundClient(cdnXHSettings, uDual, cDual.item.ID)
+			appendInboundClient(directXHSettings, uDual, cDual.item.ID)
+			if t := xhttpRoutes[req.CDNDomain]; t != nil {
+				t.hits = append(t.hits, cDual)
+			}
+		}
+
+		// 25. Upload via Reality XHTTP -> Download via Direct Real TLS XHTTP
+		if realityXHSettings != nil && directXHSettings != nil {
+			uDual := labNewUUID()
+			dName := fmt.Sprintf("25-DualPath-Reality-Up-Direct-Down-%d", httpsPort)
+			cDual := addCfg(DirectLabConfigItem{
+				ID:        "c25-xhttp-dual-reality-direct",
+				Name:      dName,
+				Category:  "xhttp-dual",
+				Protocol:  "vless",
+				Transport: "xhttp-dual",
+				Security:  "reality+tls",
+				Port:      httpsPort,
+				SNI:       snis[1] + " / " + req.DirectDomain,
+				Path:      xhttpPath,
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path · Upload Reality (%s:%d, stream-up) -> Download Direct TLS (%s:%d, stream-down) · Path %s", snis[1], httpsPort, req.DirectDomain, xhttpPort, xhttpPath),
+				URI:       buildXHTTPDualPathURI(uDual, labCleanHostAddr(req.ServerAddr), httpsPort, "reality", snis[1], xhttpPath, realityPubKey, realitySID, false, makeDirectDownSettings(), dName),
+			})
+			appendInboundClient(realityXHSettings, uDual, cDual.item.ID)
+			appendInboundClient(directXHSettings, uDual, cDual.item.ID)
+			if t := primaryRoutes[snis[1]]; t != nil {
+				t.hits = append(t.hits, cDual)
+			}
+		}
+
+		// 26. Upload via CF CDN XHTTP -> Download via Reality XHTTP
+		if cdnXHSettings != nil && realityXHSettings != nil {
+			uDual := labNewUUID()
+			dName := fmt.Sprintf("26-DualPath-CF-Up-Reality-Down-%d", xhttpPort)
+			cDual := addCfg(DirectLabConfigItem{
+				ID:        "c26-xhttp-dual-cf-reality",
+				Name:      dName,
+				Category:  "xhttp-dual",
+				Protocol:  "vless",
+				Transport: "xhttp-dual",
+				Security:  "tls+reality",
+				Port:      xhttpPort,
+				SNI:       req.CDNDomain + " / " + snis[1],
+				Path:      xhttpPath,
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path · Upload CF CDN (%s:%d, stream-up) -> Download Reality (%s:%d, stream-down) · Path %s", req.CDNDomain, xhttpPort, snis[1], httpsPort, xhttpPath),
+				URI:       buildXHTTPDualPathURI(uDual, cfConnectPlain, xhttpPort, "tls", req.CDNDomain, xhttpPath, "", "", false, makeRealityDownSettings(), dName),
+			})
+			appendInboundClient(cdnXHSettings, uDual, cDual.item.ID)
+			appendInboundClient(realityXHSettings, uDual, cDual.item.ID)
+			if t := xhttpRoutes[req.CDNDomain]; t != nil {
+				t.hits = append(t.hits, cDual)
+			}
+		}
 	}
-	if err := os.WriteFile(xrayCfgPath, cfgBytes, 0o600); err != nil {
-		return empty, fmt.Errorf("writing isolated xray.json: %w", err)
+
+	// ---- Group G: Client-Side TLS Fragmentation (tlshello 10-20 / 10-20 · 3X-UI Compatible) ----
+	var fragProfiles []map[string]any
+	if req.IncludeFragment {
+		addFrag := func(id, name, addr string, port int, transport, sni, path string, insecure bool, targetSettings map[string]any, routeTarget *labSNITarget) {
+			if targetSettings == nil || port <= 0 {
+				return
+			}
+			uFrag := labNewUUID()
+			prof := buildLabFragmentProfileJSON(name, addr, port, uFrag, transport, sni, path, insecure)
+			fragProfiles = append(fragProfiles, prof)
+			profBytes, _ := json.Marshal(prof)
+			cFrag := addCfg(DirectLabConfigItem{
+				ID:        id,
+				Name:      name,
+				Category:  "tls-fragment",
+				Protocol:  "vless",
+				Transport: transport + "+frag",
+				Security:  "tls-fragment",
+				Port:      port,
+				SNI:       sni,
+				Path:      path,
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · %s · Real TLS · Port %d · SNI %s · Path %s + Client TLS Fragment (packets: tlshello, length: 10-20, interval: 10-20)", strings.ToUpper(transport), port, sni, path),
+				URI:       string(profBytes),
+			})
+			appendInboundClient(targetSettings, uFrag, cFrag.item.ID)
+			if routeTarget != nil {
+				routeTarget.hits = append(routeTarget.hits, cFrag)
+			}
+		}
+		if req.IncludeDirect && req.DirectDomain != "" {
+			addFrag("c27-frag-direct-ws", fmt.Sprintf("27-Frag-Direct-TLS-WS-%d", httpsPort),
+				req.DirectDomain, httpsPort, "ws", req.DirectDomain, wsPath, directSelfSigned,
+				directWSSettings, primaryRoutes[req.DirectDomain])
+			if xhttpNet == "xhttp" {
+				addFrag("c28-frag-direct-xhttp", fmt.Sprintf("28-Frag-Direct-TLS-XHTTP-%d", xhttpPort),
+					req.DirectDomain, xhttpPort, "xhttp", req.DirectDomain, xhttpPath, directSelfSigned,
+					directXHSettings, xhttpRoutes[req.DirectDomain])
+			}
+		}
+		if req.IncludeCDN && req.CDNDomain != "" {
+			addFrag("c29-frag-cf-ws", fmt.Sprintf("29-Frag-CF-CDN-WS-%d", httpsPort),
+				cfConnectPlain, httpsPort, "ws", req.CDNDomain, wsPath, false,
+				cdnWSSettings, primaryRoutes[req.CDNDomain])
+			if xhttpNet == "xhttp" {
+				addFrag("c30-frag-cf-xhttp", fmt.Sprintf("30-Frag-CF-CDN-XHTTP-%d", xhttpPort),
+					cfConnectPlain, xhttpPort, "xhttp", req.CDNDomain, xhttpPath, false,
+					cdnXHSettings, xhttpRoutes[req.CDNDomain])
+			}
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	xrayCmd, err := labXrayStart(ctx, xrayBin, xrayCfgPath)
-	if err != nil {
-		cancel()
-		return empty, err
+
+	// Start isolated Xray process when any Xray inbound was built.
+	var xrayCmd *exec.Cmd
+	if len(inbounds) > 0 {
+		xrayCfg := map[string]any{
+			"log": map[string]any{
+				"loglevel": "info",
+				"access":   accessLogPath,
+			},
+			"inbounds": inbounds,
+			"outbounds": []map[string]any{
+				{"tag": "direct", "protocol": "freedom"},
+				{"tag": "block", "protocol": "blackhole"},
+			},
+			"routing": map[string]any{
+				"domainStrategy": "AsIs",
+				"rules": []map[string]any{
+					{
+						"type":        "field",
+						"ip":          []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7"},
+						"outboundTag": "block",
+					},
+					{
+						"type":        "field",
+						"protocol":    []string{"bittorrent"},
+						"outboundTag": "block",
+					},
+				},
+			},
+		}
+		xrayCfgPath := filepath.Join(workDir, "xray.json")
+		cfgBytes, err := json.MarshalIndent(xrayCfg, "", "  ")
+		if err != nil {
+			cancel()
+			return empty, err
+		}
+		if err := os.WriteFile(xrayCfgPath, cfgBytes, 0o600); err != nil {
+			cancel()
+			return empty, fmt.Errorf("writing isolated xray.json: %w", err)
+		}
+		xrayCmd, err = labXrayStart(ctx, xrayBin, xrayCfgPath)
+		if err != nil {
+			cancel()
+			return empty, err
+		}
 	}
 
-	// Build subscription body
+	// ---- Group H: Next-Gen QUIC & Anti-DPI via Isolated sing-box (Hysteria2 + Port-Hop, TUIC v5, AnyTLS) ----
+	var singboxCmd *exec.Cmd
+	var singboxVer string
+	var singboxLogPath string
+	var hopRange *labPortHopRange
+	if req.IncludeNextGen {
+		sbBin, sbVer, sbErr := labSingBoxEnsure(ctx, confDir)
+		if sbErr != nil {
+			if len(inbounds) == 0 {
+				cancel()
+				return empty, fmt.Errorf("preparing sing-box for Next-Gen lab: %w", sbErr)
+			}
+			notes = append(notes, fmt.Sprintf("Next-Gen QUIC/AnyTLS skipped (%v); all Xray configs started normally.", sbErr))
+		} else {
+			sbCertFile, sbKeyFile := certFile, keyFile
+			sbSNI := req.DirectDomain
+			sbConnect := req.DirectDomain
+			sbInsecure := directSelfSigned
+			if sbSNI == "" || !needTLS {
+				sbSNI = snis[0]
+				sbConnect = addrHost
+				sbCertFile = filepath.Join(workDir, "sb-cert.pem")
+				sbKeyFile = filepath.Join(workDir, "sb-key.pem")
+				if _, cerr := engine.EnsureCert(sbCertFile, sbKeyFile, sbSNI); cerr != nil {
+					if len(inbounds) == 0 {
+						cancel()
+						return empty, fmt.Errorf("creating ephemeral sing-box cert: %w", cerr)
+					}
+					notes = append(notes, "Could not create temporary sing-box SSL cert; skipped Next-Gen group.")
+					sbBin = ""
+				}
+				sbInsecure = true
+			}
+			if sbBin != "" {
+				singboxLogPath = filepath.Join(workDir, "singbox.log")
+				_ = os.WriteFile(singboxLogPath, nil, 0o600)
+				sbJSON, sbTCP, sbUDP, sbHop, berr := buildLabSingBoxConfig(
+					sbVer, singboxLogPath, sbCertFile, sbKeyFile, sbSNI, sbConnect, sbInsecure, usedPorts, addCfg,
+				)
+				if berr != nil {
+					if len(inbounds) == 0 {
+						cancel()
+						return empty, berr
+					}
+					notes = append(notes, fmt.Sprintf("Next-Gen QUIC/AnyTLS config build error (%v); Xray configs active.", berr))
+				} else {
+					sbCfgPath := filepath.Join(workDir, "singbox.json")
+					if werr := os.WriteFile(sbCfgPath, sbJSON, 0o600); werr != nil {
+						if len(inbounds) == 0 {
+							cancel()
+							return empty, werr
+						}
+						notes = append(notes, fmt.Sprintf("Writing singbox.json failed (%v).", werr))
+					} else if cmd, serr := labSingBoxStart(ctx, sbBin, sbCfgPath); serr != nil {
+						if len(inbounds) == 0 {
+							cancel()
+							return empty, serr
+						}
+						notes = append(notes, fmt.Sprintf("Isolated sing-box failed to start (%v); Xray configs active.", serr))
+					} else {
+						singboxCmd = cmd
+						singboxVer = sbVer
+						openedPorts = append(openedPorts, sbTCP...)
+						openedUDPPorts = append(openedUDPPorts, sbUDP...)
+						hopRange = sbHop
+					}
+				}
+			}
+		}
+	}
+
+	// Build main base64 subscription (pure share URIs — vless/vmess/trojan/ss/hy2/tuic/anytls)
+	// plus separate JSON-array subscription for client-side TLS Fragment profiles.
 	rawURIs := make([]string, 0, len(cfgs))
 	for _, c := range cfgs {
-		rawURIs = append(rawURIs, c.item.URI)
+		if c.item.Category == "tls-fragment" {
+			continue
+		}
+		if c.item.URI != "" {
+			rawURIs = append(rawURIs, c.item.URI)
+		}
 	}
 	subText := base64.StdEncoding.EncodeToString([]byte(strings.Join(rawURIs, "\n")))
 
-	// Determine public Guest URL & Subscription URL (prefers CF CDN domain so
+	var fragSubJSON string
+	if len(fragProfiles) > 0 {
+		if b, merr := json.MarshalIndent(fragProfiles, "", "  "); merr == nil {
+			fragSubJSON = string(b)
+		}
+	}
+
+	// Determine public Guest URL & Subscription URLs (prefers CF CDN domain so
 	// testers can open it even if the direct Foreign IP is blocked in their city!).
 	portSuffix := ""
 	if httpsPort != 443 {
 		portSuffix = ":" + strconv.Itoa(httpsPort)
 	}
-	var guestURL, subURL string
+	var guestURL, subURL, fragSubURL string
 	if req.IncludeCDN && req.CDNDomain != "" {
 		guestURL = "https://" + req.CDNDomain + portSuffix + "/lab/" + req.GuestToken
 		subURL = guestURL + "/sub"
+		if fragSubJSON != "" {
+			fragSubURL = guestURL + "/sub-frag"
+		}
 	} else if req.IncludeDirect && req.DirectDomain != "" {
 		guestURL = "https://" + req.DirectDomain + portSuffix + "/lab/" + req.GuestToken
 		subURL = guestURL + "/sub"
+		if fragSubJSON != "" {
+			fragSubURL = guestURL + "/sub-frag"
+		}
+	}
+
+	var portHopStr string
+	if hopRange != nil {
+		portHopStr = fmt.Sprintf("%d-%d", hopRange.Start, hopRange.End)
 	}
 
 	now := time.Now().UTC()
@@ -1747,30 +2111,36 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		guestToken:      req.GuestToken,
 		workDir:         workDir,
 		accessLog:       accessLogPath,
+		singboxLog:      singboxLogPath,
 		startedAt:       now,
 		expiresAt:       now.Add(time.Duration(req.TTLSeconds) * time.Second),
 		xrayPath:        xrayBin,
 		xrayVersion:     xrayVer,
+		singboxVersion:  singboxVer,
 		httpsPort:       httpsPort,
 		httpPort:        plainHTTPPort,
 		openPorts:       openedPorts,
 		openUDPPorts:    openedUDPPorts,
+		portHopRange:    portHopStr,
 		directDomain:    req.DirectDomain,
 		cdnDomain:       req.CDNDomain,
 		cleanCFIP:       req.CleanCFIP,
 		certSource:      certSource,
 		guestURL:        guestURL,
 		subURL:          subURL,
+		fragSubURL:      fragSubURL,
 		notes:           notes,
 		configs:         cfgs,
 		byID:            byID,
 		subText:         subText,
+		fragSubJSON:     fragSubJSON,
 		rawURIs:         rawURIs,
 		visitors:        map[string]*DirectLabVisitor{},
 		peerByLocalPort: map[int]string{},
 		cancel:          cancel,
 		listeners:       listeners,
 		xrayCmd:         xrayCmd,
+		singboxCmd:      singboxCmd,
 	}
 
 	// Start local Decoy Website + Zero-Login Guest Test Portal on guestLn.
@@ -1807,8 +2177,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		go serveLabSNIMux(ctx, altTLSLn, altRoutes, defAlt, inst.recordLocalPeerIP)
 	}
 
-	// Open temporary firewall ports (real Linux root host only; no-op in tests).
+	// Open temporary firewall ports + UDP port-hopping NAT rules (real Linux root host only).
 	labFirewallOpen(confDir, req.SessionID, openedPorts, openedUDPPorts)
+	labFirewallOpenPortHop(confDir, req.SessionID, hopRange)
 
 	// Schedule guaranteed agent-side self-destruct timer (even if panel disconnects!).
 	inst.timer = time.AfterFunc(time.Duration(req.TTLSeconds)*time.Second, func() {
@@ -1852,6 +2223,7 @@ func stopDirectLabInstance(inst *directLabInstance) bool {
 	gs := inst.guestSrv
 	lns := inst.listeners
 	cmd := inst.xrayCmd
+	sbCmd := inst.singboxCmd
 	workDir := inst.workDir
 	confDir := inst.confDir
 	sid := inst.sessionID
@@ -1874,6 +2246,9 @@ func stopDirectLabInstance(inst *directLabInstance) bool {
 	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
+	}
+	if sbCmd != nil && sbCmd.Process != nil {
+		_ = sbCmd.Process.Kill()
 	}
 	labFirewallClose(confDir, sid)
 	if workDir != "" {
@@ -1909,6 +2284,22 @@ func GetDirectLabSub(guestToken, clientIP string) (string, bool) {
 	}
 	inst.recordVisitor(clientIP, "", true)
 	return inst.subText, true
+}
+
+// GetDirectLabFragSub returns the JSON-array subscription of client-side TLS
+// Fragmentation profiles for a matching guest token.
+func GetDirectLabFragSub(guestToken, clientIP string) (string, bool) {
+	directLabMu.Lock()
+	inst := activeLab
+	directLabMu.Unlock()
+	if inst == nil || inst.fragSubJSON == "" {
+		return "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(inst.guestToken), []byte(guestToken)) != 1 {
+		return "", false
+	}
+	inst.recordVisitor(clientIP, "", true)
+	return inst.fragSubJSON, true
 }
 
 // TagDirectLabVisitor lets a tester record a human label (e.g. "Shiraz - MTN").
@@ -1979,53 +2370,45 @@ var (
 	xrayAccessFromRe  = regexp.MustCompile(`from\s+(?:tcp:|udp:)?(\[[^\]]+\]|[^:\s]+):([0-9]+)`)
 )
 
-func (inst *directLabInstance) parseAccessLogLocked() map[string]struct {
-	hits    int64
-	ips     []string
-	lastHit string
-} {
-	out := map[string]struct {
-		hits    int64
-		ips     []string
-		lastHit string
-	}{}
+func (inst *directLabInstance) parseAccessLogLocked() map[string]labLogStat {
+	out := map[string]labLogStat{}
 	f, err := os.Open(inst.accessLog)
-	if err != nil {
-		return out
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 512*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if !strings.Contains(line, "accepted") {
-			continue
-		}
-		em := xrayAccessEmailRe.FindStringSubmatch(line)
-		if len(em) != 2 {
-			continue
-		}
-		id := em[1]
-		cur := out[id]
-		cur.hits++
-		if fm := xrayAccessFromRe.FindStringSubmatch(line); len(fm) == 3 {
-			ip := strings.Trim(fm[1], "[]")
-			if ip == "127.0.0.1" || ip == "::1" {
-				if lport, perr := strconv.Atoi(fm[2]); perr == nil {
-					if realIP := inst.lookupLocalPeerIP(lport); realIP != "" {
-						ip = realIP
+	if err == nil {
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), 512*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if !strings.Contains(line, "accepted") {
+				continue
+			}
+			em := xrayAccessEmailRe.FindStringSubmatch(line)
+			if len(em) != 2 {
+				continue
+			}
+			id := em[1]
+			cur := out[id]
+			cur.hits++
+			if fm := xrayAccessFromRe.FindStringSubmatch(line); len(fm) == 3 {
+				ip := strings.Trim(fm[1], "[]")
+				if ip == "127.0.0.1" || ip == "::1" {
+					if lport, perr := strconv.Atoi(fm[2]); perr == nil {
+						if realIP := inst.lookupLocalPeerIP(lport); realIP != "" {
+							ip = realIP
+						}
 					}
 				}
+				if ip != "" && !slices.Contains(cur.ips, ip) && len(cur.ips) < 32 {
+					cur.ips = append(cur.ips, ip)
+				}
 			}
-			if ip != "" && !slices.Contains(cur.ips, ip) && len(cur.ips) < 32 {
-				cur.ips = append(cur.ips, ip)
+			if len(line) >= 19 {
+				cur.lastHit = line[:19]
 			}
+			out[id] = cur
 		}
-		if len(line) >= 19 {
-			cur.lastHit = line[:19]
-		}
-		out[id] = cur
 	}
+	parseSingBoxLog(inst.singboxLog, out)
 	return out
 }
 
@@ -2064,27 +2447,30 @@ func (inst *directLabInstance) snapshot() DirectLabStatus {
 		rem = 0
 	}
 	return DirectLabStatus{
-		Active:       true,
-		SessionID:    inst.sessionID,
-		GuestToken:   inst.guestToken,
-		StartedAt:    inst.startedAt.Format(time.RFC3339),
-		ExpiresAt:    inst.expiresAt.Format(time.RFC3339),
-		RemainingSec: rem,
-		XrayPath:     inst.xrayPath,
-		XrayVersion:  inst.xrayVersion,
-		HTTPSPort:    inst.httpsPort,
-		HTTPPort:     inst.httpPort,
-		OpenPorts:    append([]int(nil), inst.openPorts...),
-		OpenUDPPorts: append([]int(nil), inst.openUDPPorts...),
-		DirectDomain: inst.directDomain,
-		CDNDomain:    inst.cdnDomain,
-		CleanCFIP:    inst.cleanCFIP,
-		CertSource:   inst.certSource,
-		GuestURL:     inst.guestURL,
-		SubURL:       inst.subURL,
-		Notes:        append([]string(nil), inst.notes...),
-		Configs:      items,
-		Visitors:     visitors,
+		Active:         true,
+		SessionID:      inst.sessionID,
+		GuestToken:     inst.guestToken,
+		StartedAt:      inst.startedAt.Format(time.RFC3339),
+		ExpiresAt:      inst.expiresAt.Format(time.RFC3339),
+		RemainingSec:   rem,
+		XrayPath:       inst.xrayPath,
+		XrayVersion:    inst.xrayVersion,
+		SingBoxVersion: inst.singboxVersion,
+		HTTPSPort:      inst.httpsPort,
+		HTTPPort:       inst.httpPort,
+		OpenPorts:      append([]int(nil), inst.openPorts...),
+		OpenUDPPorts:   append([]int(nil), inst.openUDPPorts...),
+		PortHopRange:   inst.portHopRange,
+		DirectDomain:   inst.directDomain,
+		CDNDomain:      inst.cdnDomain,
+		CleanCFIP:      inst.cleanCFIP,
+		CertSource:     inst.certSource,
+		GuestURL:       inst.guestURL,
+		SubURL:         inst.subURL,
+		FragSubURL:     inst.fragSubURL,
+		Notes:          append([]string(nil), inst.notes...),
+		Configs:        items,
+		Visitors:       visitors,
 	}
 }
 
@@ -2130,10 +2516,32 @@ func (inst *directLabInstance) guestHandler() http.Handler {
 			return
 		}
 
-		// QR Code SVG endpoint: GET /lab/<token>/qr.svg
-		if r.URL.Path == prefix+"/qr.svg" {
-			subURL := buildRequestSubURL(r, inst.guestToken)
-			svg, err := GenerateQRSVG(subURL)
+		// TLS Fragmentation JSON Subscription endpoint: GET /lab/<token>/sub-frag
+		if r.URL.Path == prefix+"/sub-frag" {
+			if inst.fragSubJSON == "" {
+				http.NotFound(w, r)
+				return
+			}
+			ip := realClientIP(r)
+			inst.recordVisitor(ip, "", true)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+			titleB64 := base64.StdEncoding.EncodeToString([]byte("Direct-Lab-Fragment-" + inst.sessionID))
+			w.Header().Set("Profile-Title", "base64:"+titleB64)
+			w.Header().Set("Profile-Update-Interval", "1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, inst.fragSubJSON)
+			return
+		}
+
+		// QR Code SVG endpoint: GET /lab/<token>/qr.svg and /lab/<token>/qr-frag.svg
+		if r.URL.Path == prefix+"/qr.svg" || r.URL.Path == prefix+"/qr-frag.svg" {
+			targetURL := buildRequestSubURL(r, inst.guestToken)
+			if strings.HasSuffix(r.URL.Path, "/qr-frag.svg") {
+				targetURL = strings.TrimSuffix(targetURL, "/sub") + "/sub-frag"
+			}
+			svg, err := GenerateQRSVG(targetURL)
 			if err != nil {
 				http.Error(w, "qr error", http.StatusInternalServerError)
 				return
@@ -2190,9 +2598,13 @@ func RenderGuestLabPage(w http.ResponseWriter, snap DirectLabStatus, subURL, cli
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 
 	working := 0
+	fragCount := 0
 	for _, c := range snap.Configs {
 		if c.Status == "working" {
 			working++
+		}
+		if c.Category == "tls-fragment" {
+			fragCount++
 		}
 	}
 	remMin := (snap.RemainingSec + 59) / 60
@@ -2204,6 +2616,32 @@ func RenderGuestLabPage(w http.ResponseWriter, snap DirectLabStatus, subURL, cli
 	v2rayNGDeep := "v2rayng://install-config?url=" + url.QueryEscape(subURL)
 	hiddifyDeep := "hiddify://import/" + subURL
 	streisandDeep := "streisand://import/" + subURL
+
+	fragCard := ""
+	if fragCount > 0 || snap.FragSubURL != "" {
+		fSub := snap.FragSubURL
+		if fSub == "" && strings.HasSuffix(subURL, "/sub") {
+			fSub = strings.TrimSuffix(subURL, "/sub") + "/sub-frag"
+		}
+		if fSub != "" {
+			escFSub := html.EscapeString(fSub)
+			fV2Deep := "v2rayng://install-config?url=" + url.QueryEscape(fSub)
+			fHidDeep := "hiddify://import/" + fSub
+			fragCard = fmt.Sprintf(`
+  <div class="card">
+    <h2>Bonus — TLS Fragmentation Subscription (%d profiles)</h2>
+    <p>Client-side <code>tlshello</code> SNI splitting (10-20B / 10-20ms). Import this extra JSON link in <strong>v2rayNG</strong>, <strong>v2rayN</strong>, or <strong>Hiddify</strong> if normal TLS fails on your ISP.</p>
+    <div class="qr"><img src="%s/qr-frag.svg" alt="TLS Fragment Subscription QR Code"></div>
+    <textarea rows="2" readonly>%s</textarea>
+    <div class="btns">
+      <a class="btn primary" href="%s">Open Fragment in v2rayNG</a>
+      <a class="btn" href="%s">Open Fragment in Hiddify</a>
+    </div>
+  </div>`,
+				fragCount, html.EscapeString(basePrefix), escFSub,
+				html.EscapeString(fV2Deep), html.EscapeString(fHidDeep))
+		}
+	}
 
 	savedBanner := ""
 	if saved {
@@ -2272,12 +2710,12 @@ ol{margin:0;padding-left:20px;color:var(--muted);font-size:.9rem}li{margin:4px 0
       <a class="btn" href="%s">Refresh Status</a>
     </div>
   </div>
-
+%s
   <div class="card">
     <h2>How to Test (30 Seconds)</h2>
     <ol>
       <li>Turn your existing VPN <strong>OFF</strong> (use your real ISP / mobile data).</li>
-      <li>Import the subscription link above (or scan the QR code) in <strong>v2rayNG</strong>, <strong>Hiddify</strong>, <strong>Streisand</strong>, <strong>V2Box</strong>, or <strong>v2rayN</strong>.</li>
+      <li>Import the subscription link above (or scan the QR code) in <strong>Hiddify</strong> (supports all configs including Hysteria2/TUIC/AnyTLS), <strong>v2rayNG</strong>, <strong>Streisand</strong>, <strong>V2Box</strong>, or <strong>v2rayN</strong>.</li>
       <li>Tap <strong>Update Subscription</strong>, then run <strong>Real Delay / Test All Configs</strong> (and optionally Speed Test on the fastest 2–3).</li>
       <li>Results appear automatically on the administrator's dashboard — no screenshots needed!</li>
     </ol>
@@ -2289,7 +2727,7 @@ ol{margin:0;padding-left:20px;color:var(--muted);font-size:.9rem}li{margin:4px 0
 		savedBanner, html.EscapeString(basePrefix),
 		html.EscapeString(basePrefix), escSub,
 		html.EscapeString(v2rayNGDeep), html.EscapeString(hiddifyDeep), html.EscapeString(streisandDeep),
-		html.EscapeString(basePrefix))
+		html.EscapeString(basePrefix), fragCard)
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, b.String())
 }
