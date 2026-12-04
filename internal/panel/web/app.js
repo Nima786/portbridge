@@ -8495,6 +8495,7 @@
   let dlabSessionsCache = [];
   let dlabHistoryCache = [];
   const dlabCardState = {};
+  const dlabDeployCache = {};
   let dlabPushContext = null;
 
   function dlabRandSuffix() {
@@ -8617,12 +8618,53 @@
     return lines.join('\n');
   }
 
-  function dlabOpenPush3XUI(cfg, serverID, serverName, serverAddr) {
-    if (!cfg || !cfg.deploy_json) {
+  async function dlabResolveDeployJSON(sessionID, cfg) {
+    if (!cfg) return '';
+    if (cfg.deploy_json) return cfg.deploy_json;
+    const key = `${sessionID || ''}:${cfg.id || ''}`;
+    if (dlabDeployCache[key]) return dlabDeployCache[key];
+    if (!sessionID || !cfg.id) return '';
+    const res = await api('GET', '/api/directlab/' + encodeURIComponent(sessionID) + '/deploy/' + encodeURIComponent(cfg.id));
+    if (res && res.deploy_json) {
+      dlabDeployCache[key] = res.deploy_json;
+      return res.deploy_json;
+    }
+    return '';
+  }
+
+  async function dlabCopyDeployJSON(sessionID, cfg, btn, origLabel) {
+    if (btn) btn.disabled = true;
+    try {
+      const jsonText = await dlabResolveDeployJSON(sessionID, cfg);
+      if (!jsonText) {
+        setStatus('Deploy JSON is not available for this config.', true);
+        return;
+      }
+      await copyTextWithButton(jsonText, btn, origLabel);
+    } catch (e) {
+      setStatus(e.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function dlabOpenPush3XUI(sessionID, cfg, serverID, serverName, serverAddr, btn) {
+    if (btn) btn.disabled = true;
+    let deployJSON = '';
+    try {
+      deployJSON = await dlabResolveDeployJSON(sessionID, cfg);
+    } catch (e) {
+      setStatus(e.message, true);
+      if (btn) btn.disabled = false;
+      return;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+    if (!cfg || !deployJSON) {
       setStatus('This config does not have a 3X-UI inbound JSON payload.', true);
       return;
     }
-    dlabPushContext = { cfg, serverID: serverID || '', serverName: serverName || serverAddr || '' };
+    dlabPushContext = { cfg: { ...cfg, deploy_json: deployJSON }, serverID: serverID || '', serverName: serverName || serverAddr || '' };
     if ($('dlab-push-error')) $('dlab-push-error').textContent = '';
     if ($('dlab-push-cfg-label')) {
       $('dlab-push-cfg-label').textContent = `Config: ${cfg.name} (${dlabCategoryLabel(cfg.category)} · ${String(cfg.protocol || '').toUpperCase()} / ${cfg.transport || ''})`;
@@ -8652,7 +8694,7 @@
     let defCert = '';
     let defKey = '';
     try {
-      const parsed = JSON.parse(cfg.deploy_json);
+      const parsed = JSON.parse(deployJSON);
       const ss = typeof parsed.streamSettings === 'string' ? JSON.parse(parsed.streamSettings) : parsed.streamSettings;
       if (ss && ss.security === 'tls') {
         isTLS = true;
@@ -8674,30 +8716,32 @@
 
   function dlabConfigActionButtons(c, opts) {
     const btns = [];
+    const sessID = (opts && opts.sessionID) || '';
+    const hasDeploy = Boolean(c.deploy_json) || Boolean(opts && opts.live && c.deploy_target);
     if (opts && opts.includeURI && c.uri) {
       btns.push(h('button', {
         type: 'button',
         onclick: (ev) => copyTextWithButton(c.uri, ev.currentTarget, 'Copy URI'),
       }, 'Copy URI'));
     }
-    if (c.deploy_json) {
+    if (hasDeploy) {
       if (c.deploy_target === '3x-ui') {
         btns.push(h('button', {
           type: 'button',
           title: 'Copy JSON ready to paste into 3X-UI -> Inbounds -> Import Inbound',
-          onclick: (ev) => copyTextWithButton(c.deploy_json, ev.currentTarget, 'Copy 3X-UI JSON'),
+          onclick: (ev) => dlabCopyDeployJSON(sessID, c, ev.currentTarget, 'Copy 3X-UI JSON'),
         }, 'Copy 3X-UI JSON'));
         btns.push(h('button', {
           type: 'button',
           class: 'primary',
           title: 'Create this inbound directly via 3X-UI API (one-time credentials)',
-          onclick: () => dlabOpenPush3XUI(c, opts && opts.serverID, opts && opts.serverName, opts && opts.serverAddr),
+          onclick: (ev) => dlabOpenPush3XUI(sessID, c, opts && opts.serverID, opts && opts.serverName, opts && opts.serverAddr, ev.currentTarget),
         }, 'Push to 3X-UI'));
       } else if (c.deploy_target === 'sing-box') {
         btns.push(h('button', {
           type: 'button',
           title: 'Copy standalone sing-box server JSON config',
-          onclick: (ev) => copyTextWithButton(c.deploy_json, ev.currentTarget, 'Copy sing-box JSON'),
+          onclick: (ev) => dlabCopyDeployJSON(sessID, c, ev.currentTarget, 'Copy sing-box JSON'),
         }, 'Copy sing-box JSON'));
       }
     }
@@ -8989,7 +9033,7 @@
                   }),
                   h('td', null,
                     h('div', { class: 'dlab-cfg-actions' },
-                      dlabConfigActionButtons(c, { includeURI: false, serverID: s.server_id, serverName: s.server_name, serverAddr: s.server_addr }))));
+                      dlabConfigActionButtons(c, { live: true, sessionID: s.id, includeURI: false, serverID: s.server_id, serverName: s.server_name, serverAddr: s.server_addr }))));
               }))));
       } else {
         const cfgRows = filteredCfgs.map((c) => {
@@ -9010,7 +9054,7 @@
                 ipNote),
               h('div', { class: 'dlab-cfg-recipe' }, c.recipe)),
             h('div', { class: 'dlab-cfg-actions' },
-              dlabConfigActionButtons(c, { includeURI: true, serverID: s.server_id, serverName: s.server_name, serverAddr: s.server_addr })));
+              dlabConfigActionButtons(c, { live: true, sessionID: s.id, includeURI: true, serverID: s.server_id, serverName: s.server_name, serverAddr: s.server_addr })));
         });
         bodyContent = cfgRows.length
           ? h('div', { class: 'dlab-cfg-list' }, cfgRows)
@@ -9110,7 +9154,7 @@
               ipLabels.length ? h('span', { class: 'meta-chip' }, ipLabels.join(', ')) : null),
             h('div', { class: 'dlab-cfg-recipe' }, c.recipe)),
           h('div', { class: 'dlab-cfg-actions' },
-            dlabConfigActionButtons(c, { includeURI: false, serverID: rep.server_id, serverName: rep.server_name, serverAddr: rep.server_addr })));
+            dlabConfigActionButtons(c, { live: false, sessionID: rep.id, includeURI: false, serverID: rep.server_id, serverName: rep.server_name, serverAddr: rep.server_addr })));
       });
 
       return h('details', { class: 'card dlab-hist-card' },

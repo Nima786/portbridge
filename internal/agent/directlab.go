@@ -12,6 +12,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -159,6 +160,7 @@ type DirectLabStatus struct {
 	SubURL         string                `json:"sub_url,omitempty"`
 	FragSubURL     string                `json:"frag_sub_url,omitempty"`
 	Notes          []string              `json:"notes,omitempty"`
+	ConfigCount    int                   `json:"config_count,omitempty"`
 	Configs        []DirectLabConfigItem `json:"configs,omitempty"`
 	Visitors       []DirectLabVisitor    `json:"visitors,omitempty"`
 	Error          string                `json:"error,omitempty"`
@@ -173,6 +175,7 @@ type labLogStat struct {
 
 type labConfigRuntime struct {
 	item       DirectLabConfigItem
+	deployJSON string
 	handshakes atomic.Int64
 }
 
@@ -1181,7 +1184,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	byID := map[string]*labConfigRuntime{}
 	addCfg := func(it DirectLabConfigItem) *labConfigRuntime {
 		it.Status = "untested"
-		rt := &labConfigRuntime{item: it}
+		dj := it.DeployJSON
+		it.DeployJSON = ""
+		rt := &labConfigRuntime{item: it, deployJSON: dj}
 		cfgs = append(cfgs, rt)
 		byID[it.ID] = rt
 		return rt
@@ -2893,13 +2898,46 @@ func stopDirectLabInstance(inst *directLabInstance) bool {
 // GetDirectLabStatus returns the live snapshot of the active lab session,
 // including parsed Xray access-log traffic hits and visitor tags.
 func GetDirectLabStatus() DirectLabStatus {
+	return GetDirectLabStatusOpts("all")
+}
+
+// GetDirectLabStatusOpts returns the live snapshot controlling whether per-config
+// DeployJSON blobs are embedded: "" (none — small wire payload), "working"
+// (winners only — for history archiving), or "all".
+func GetDirectLabStatusOpts(deployMode string) DirectLabStatus {
 	directLabMu.Lock()
 	inst := activeLab
 	directLabMu.Unlock()
 	if inst == nil {
 		return DirectLabStatus{Active: false}
 	}
-	return inst.snapshot()
+	return inst.snapshotOpts(deployMode)
+}
+
+// GetDirectLabDeploy returns the production DeployTarget and DeployJSON for a
+// single active lab config ID on demand (avoiding sending ~35 KB of JSON on
+// every 10-second status poll).
+func GetDirectLabDeploy(cfgID string) (target, deployJSON string, ok bool) {
+	cfgID = strings.TrimSpace(cfgID)
+	if cfgID == "" {
+		return "", "", false
+	}
+	directLabMu.Lock()
+	inst := activeLab
+	directLabMu.Unlock()
+	if inst == nil {
+		return "", "", false
+	}
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	if inst.stopped {
+		return "", "", false
+	}
+	rt := inst.byID[cfgID]
+	if rt == nil || rt.deployJSON == "" {
+		return "", "", false
+	}
+	return rt.item.DeployTarget, rt.deployJSON, true
 }
 
 // GetDirectLabSub returns the base64 subscription text for a matching token
@@ -3137,6 +3175,10 @@ func parseXrayStatsQueryJSON(raw []byte) (up map[string]int64, dn map[string]int
 }
 
 func (inst *directLabInstance) snapshot() DirectLabStatus {
+	return inst.snapshotOpts("all")
+}
+
+func (inst *directLabInstance) snapshotOpts(deployMode string) DirectLabStatus {
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
 	if inst.stopped {
@@ -3204,6 +3246,9 @@ func (inst *directLabInstance) snapshot() DirectLabStatus {
 		default:
 			it.Status = "untested"
 		}
+		if deployMode == "all" || (deployMode == "working" && it.Status == "working") {
+			it.DeployJSON = rt.deployJSON
+		}
 		items = append(items, it)
 	}
 	visitors := make([]DirectLabVisitor, 0, len(inst.visitors))
@@ -3238,9 +3283,30 @@ func (inst *directLabInstance) snapshot() DirectLabStatus {
 		SubURL:         inst.subURL,
 		FragSubURL:     inst.fragSubURL,
 		Notes:          append([]string(nil), inst.notes...),
+		ConfigCount:    len(items),
 		Configs:        items,
 		Visitors:       visitors,
 	}
+}
+
+// writeJSONReplyGzip writes a JSON reply compressed with gzip when the client
+// advertises Accept-Encoding: gzip (automatically handled by Go's http.Client),
+// keeping Direct Lab payloads small (~5 KB) over strict ISP/DPI links.
+func writeJSONReplyGzip(w http.ResponseWriter, r *http.Request, status int, v any) {
+	if r != nil && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		if err := json.NewEncoder(gz).Encode(v); err == nil && gz.Close() == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Vary", "Accept-Encoding")
+			w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+			w.WriteHeader(status)
+			_, _ = w.Write(buf.Bytes())
+			return
+		}
+	}
+	writeJSONReply(w, status, v)
 }
 
 // ---------------------------------------------------------------------------

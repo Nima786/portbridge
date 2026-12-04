@@ -443,12 +443,20 @@ func (p *Panel) runStartDirectLab(
 	var cfRefs []cfLabRecordRef
 	var cfTok string
 	rollbackCF := true
+	startedRemote := false
 	defer func() {
-		if !rollbackCF || len(cfRefs) == 0 {
+		if !rollbackCF {
 			return
 		}
 		dctx, dcancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer dcancel()
+		if startedRemote {
+			// Best-effort stop on the remote agent so a failed/timed-out start
+			// never leaves an orphaned lab running without DNS records.
+			sctx, scancel := context.WithTimeout(dctx, 6*time.Second)
+			_, _, _ = p.callServer(sctx, req.ServerID, http.MethodPost, "/api/directlab/stop", nil, overviewLimit)
+			scancel()
+		}
 		for _, rec := range cfRefs {
 			if rec.CreatedByLab {
 				_ = deleteLabCFRecord(dctx, cfTok, rec.ZoneID, rec.RecordID)
@@ -539,8 +547,15 @@ func (p *Panel) runStartDirectLab(
 		RealitySNIs:     req.RealitySNIs,
 	}
 	j.say("Starting isolated Direct Config Lab on %s (expires in %d min)...", srvName, req.TTLMinutes)
+	startedRemote = true
+	startWait := 45 * time.Second
+	if (needXray && !probe.XrayFound) || (req.IncludeNextGen && !probe.SingBoxFound) {
+		startWait = 150 * time.Second
+	}
+	sctx, scancel := context.WithTimeout(ctx, startWait)
 	var live agent.DirectLabStatus
-	stCode, err = p.callJSON(ctx, req.ServerID, "/api/directlab/start", startReq, &live)
+	stCode, err = p.callJSON(sctx, req.ServerID, "/api/directlab/start", startReq, &live)
+	scancel()
 	if err != nil {
 		return "", fmt.Errorf("starting direct lab on %s: %w", srvName, err)
 	}
@@ -602,9 +617,70 @@ func (p *Panel) runStartDirectLab(
 	}
 
 	rollbackCF = false
-	j.say("Direct Config Lab is live with %d test configs on %s! Zero-login Guest Link ready.", len(live.Configs), srvName)
-	logf("started direct config lab %s on %q (%d configs, expires %s)", sessionID, srvName, len(live.Configs), sess.ExpiresAt.Format(time.RFC3339))
+	cfgCnt := live.ConfigCount
+	if cfgCnt == 0 {
+		cfgCnt = len(live.Configs)
+	}
+	j.say("Direct Config Lab is live with %d test configs on %s! Zero-login Guest Link ready.", cfgCnt, srvName)
+	logf("started direct config lab %s on %q (%d configs, expires %s)", sessionID, srvName, cfgCnt, sess.ExpiresAt.Format(time.RFC3339))
 	return sessionID, nil
+}
+
+// handleGetDirectLabDeploy returns the ready-to-paste 3X-UI / sing-box deploy
+// JSON for a single config on demand (from either an active remote lab or an
+// archived Past Lab Report).
+func (p *Panel) handleGetDirectLabDeploy(w http.ResponseWriter, r *http.Request, _ authed) {
+	sessID := strings.TrimSpace(r.PathValue("id"))
+	cfgID := strings.TrimSpace(r.PathValue("cfg"))
+	if sessID == "" || cfgID == "" {
+		writeErr(w, http.StatusBadRequest, "Missing session ID or config ID.")
+		return
+	}
+	st := p.store.get()
+	for _, s := range st.DirectLabs {
+		if s.ID == sessID && !s.CleanupPending {
+			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			stCode, body, err := p.callServer(ctx, s.ServerID, http.MethodGet,
+				"/api/directlab/deploy?id="+url.QueryEscape(cfgID), nil, overviewLimit)
+			cancel()
+			if err != nil {
+				writeErr(w, http.StatusBadGateway, "Could not reach server: "+plainAgentError(err))
+				return
+			}
+			if stCode != http.StatusOK {
+				writeErr(w, http.StatusNotFound, "Deploy JSON is not available for that config (update the target server to v0.17.92+).")
+				return
+			}
+			var out struct {
+				OK           bool   `json:"ok"`
+				ID           string `json:"id"`
+				DeployTarget string `json:"deploy_target"`
+				DeployJSON   string `json:"deploy_json"`
+			}
+			if err := json.Unmarshal(body, &out); err != nil || !out.OK || out.DeployJSON == "" {
+				writeErr(w, http.StatusBadGateway, "Invalid deploy response from server.")
+				return
+			}
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+	}
+	for _, rep := range st.DirectLabHistory {
+		if rep.ID == sessID {
+			for _, c := range rep.Configs {
+				if c.ID == cfgID && c.DeployJSON != "" {
+					writeJSON(w, http.StatusOK, map[string]any{
+						"ok":            true,
+						"id":            c.ID,
+						"deploy_target": c.DeployTarget,
+						"deploy_json":   c.DeployJSON,
+					})
+					return
+				}
+			}
+		}
+	}
+	writeErr(w, http.StatusNotFound, "Deploy JSON for that Direct Lab config was not found.")
 }
 
 // handleExtendDirectLab adds time (+30m / +60m, etc.) to an active Direct Lab
@@ -886,7 +962,7 @@ func (p *Panel) stopAndCleanDirectLabWithReason(ctx context.Context, sessionID, 
 	var report *DirectLabReport
 	if !target.CleanupPending {
 		qctx, qcancel := context.WithTimeout(ctx, 4*time.Second)
-		stCode, body, qerr := p.callServer(qctx, target.ServerID, http.MethodGet, "/api/directlab/status", nil, overviewLimit)
+		stCode, body, qerr := p.callServer(qctx, target.ServerID, http.MethodGet, "/api/directlab/status?deploy_working=1", nil, overviewLimit)
 		qcancel()
 		var livePtr *agent.DirectLabStatus
 		if qerr == nil && stCode == http.StatusOK {

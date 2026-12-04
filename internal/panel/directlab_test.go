@@ -535,6 +535,12 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 		t.Fatalf("extend lab failed: %d %+v", code, extResp)
 	}
 
+	// Verify on-demand GET /api/directlab/{id}/deploy/{cfg} fetches 3X-UI JSON cleanly.
+	code, depResp, _ := b.do(http.MethodGet, "/api/directlab/"+sessID+"/deploy/c01-reality-tcp", nil, nil)
+	if code != http.StatusOK || depResp["deploy_target"] != "3x-ui" || !strings.Contains(fmt.Sprint(depResp["deploy_json"]), "realitySettings") {
+		t.Fatalf("GET /api/directlab/%s/deploy/c01-reality-tcp failed: %d %+v", sessID, code, depResp)
+	}
+
 	// Verify one-time Push to 3X-UI endpoint works against a mock 3X-UI API.
 	mock3XUI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

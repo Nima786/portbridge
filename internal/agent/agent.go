@@ -1446,7 +1446,12 @@ func newAgentHandler(token, confDir string, allowUpdates func() bool) *http.Serv
 			writeJSONReply(w, http.StatusUnprocessableEntity, DirectLabStatus{Error: err.Error()})
 			return
 		}
-		writeJSONReply(w, http.StatusOK, st)
+		// Keep the /start wire reply tiny (~1 KB, ~530B gzipped) so strict
+		// ISP/DPI links never stall on a large initial POST response; the panel
+		// fetches the live scorecard via GET /api/directlab/status.
+		st.ConfigCount = len(st.Configs)
+		st.Configs = nil
+		writeJSONReplyGzip(w, r, http.StatusOK, st)
 	})
 
 	// GET /api/directlab/status: live status & access-log hit counters for active lab.
@@ -1459,7 +1464,38 @@ func newAgentHandler(token, confDir string, allowUpdates func() bool) *http.Serv
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
-		writeJSONReply(w, http.StatusOK, GetDirectLabStatus())
+		deployMode := ""
+		if r.URL.Query().Get("include_deploy") == "1" {
+			deployMode = "all"
+		} else if r.URL.Query().Get("deploy_working") == "1" {
+			deployMode = "working"
+		}
+		writeJSONReplyGzip(w, r, http.StatusOK, GetDirectLabStatusOpts(deployMode))
+	})
+
+	// GET /api/directlab/deploy?id=<cfgID>: fetch production 3X-UI / sing-box
+	// deploy JSON for a single config on demand.
+	mux.HandleFunc("/api/directlab/deploy", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAgentAuth(r, token) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		cfgID := strings.TrimSpace(r.URL.Query().Get("id"))
+		target, dj, ok := GetDirectLabDeploy(cfgID)
+		if !ok {
+			writeJSONReply(w, http.StatusNotFound, map[string]any{"ok": false, "error": "deploy config not found"})
+			return
+		}
+		writeJSONReplyGzip(w, r, http.StatusOK, map[string]any{
+			"ok":            true,
+			"id":            cfgID,
+			"deploy_target": target,
+			"deploy_json":   dj,
+		})
 	})
 
 	// POST /api/directlab/stop: stop active lab and wipe all ephemeral certs & files.
@@ -1499,7 +1535,9 @@ func newAgentHandler(token, confDir string, allowUpdates func() bool) *http.Serv
 			writeJSONReply(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		writeJSONReply(w, http.StatusOK, st)
+		st.ConfigCount = len(st.Configs)
+		st.Configs = nil
+		writeJSONReplyGzip(w, r, http.StatusOK, st)
 	})
 
 	// POST /api/directlab/push-3xui: one-time API push of a winning inbound JSON
