@@ -8498,6 +8498,7 @@
       case 'direct-tls': return 'Direct Real TLS';
       case 'cf-cdn': return 'CF CDN';
       case 'plain': return 'Plain / Baseline';
+      case 'udp-mkcp': return 'UDP / mKCP';
       default: return cat || 'Config';
     }
   }
@@ -8558,6 +8559,9 @@
         h('span', { class: 'badge badge-accent' }, s.server_addr || 'Server'),
         live && live.xray_version ? h('span', { class: 'badge' }, `Xray ${live.xray_version}`) : null,
         live && live.https_port ? h('span', { class: 'badge' }, `HTTPS :${live.https_port}`) : null,
+        live && live.open_udp_ports && live.open_udp_ports.length
+          ? h('span', { class: 'badge' }, `UDP (${live.open_udp_ports.length} ports)`)
+          : null,
         dlabCertLabel(s.cert_source) ? h('span', { class: 'badge badge-ok' }, dlabCertLabel(s.cert_source)) : null,
         h('span', { class: 'badge' }, dlabFormatRemain(remSec)),
       ];
@@ -8621,7 +8625,7 @@
               h('span', { class: pillCls }, pillTxt),
               h('strong', null, c.name),
               h('span', { class: 'meta-chip' }, dlabCategoryLabel(c.category)),
-              h('span', { class: 'meta-chip mono' }, `:${c.port}`),
+              h('span', { class: 'meta-chip mono' }, c.category === 'udp-mkcp' ? `UDP :${c.port}` : `:${c.port}`),
               ipNote),
             h('div', { class: 'dlab-cfg-recipe' }, c.recipe)),
           h('div', { class: 'dlab-cfg-actions' },
@@ -8685,8 +8689,10 @@
   }
 
   function syncDlabDomainInputs() {
+    const incReal = $('dlab-inc-reality') && $('dlab-inc-reality').checked;
     const incDir = $('dlab-inc-direct') && $('dlab-inc-direct').checked;
     const incCDN = $('dlab-inc-cdn') && $('dlab-inc-cdn').checked;
+    if ($('dlab-reality-wrap')) $('dlab-reality-wrap').hidden = !incReal;
     if ($('dlab-domains-box')) $('dlab-domains-box').hidden = !incDir && !incCDN;
     if ($('dlab-direct-wrap')) $('dlab-direct-wrap').hidden = !incDir;
     if ($('dlab-cdn-wrap')) $('dlab-cdn-wrap').hidden = !incCDN;
@@ -8788,6 +8794,8 @@
     }
     $('dlab-inc-reality').checked = true;
     $('dlab-inc-plain').checked = true;
+    $('dlab-inc-udp').checked = true;
+    $('dlab-reality-snis').value = '';
     $('dlab-clean-cf').value = '';
 
     syncDlabDomainInputs();
@@ -8800,7 +8808,7 @@
   if ($('dlab-refresh')) $('dlab-refresh').addEventListener('click', () => loadDirectLabs(false));
   if ($('dlab-cancel')) $('dlab-cancel').addEventListener('click', () => $('dlab-dialog').close());
   if ($('dlab-server')) $('dlab-server').addEventListener('change', probeSelectedDlabServer);
-  for (const id of ['dlab-inc-reality', 'dlab-inc-direct', 'dlab-inc-cdn', 'dlab-inc-plain', 'dlab-cf-zone']) {
+  for (const id of ['dlab-inc-reality', 'dlab-inc-direct', 'dlab-inc-cdn', 'dlab-inc-plain', 'dlab-inc-udp', 'dlab-cf-zone']) {
     if ($(id)) $(id).addEventListener('change', syncDlabDomainInputs);
   }
   for (const id of ['dlab-direct-sub', 'dlab-cdn-sub']) {
@@ -8821,11 +8829,17 @@
       const incDirect = $('dlab-inc-direct').checked;
       const incCDN = $('dlab-inc-cdn').checked;
       const incPlain = $('dlab-inc-plain').checked;
+      const incUDP = $('dlab-inc-udp').checked;
+      const realitySNIs = ($('dlab-reality-snis').value || '')
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 3);
       const directSub = $('dlab-direct-sub').value.trim();
       const cdnSub = $('dlab-cdn-sub').value.trim();
       const cleanCF = $('dlab-clean-cf').value.trim();
 
-      if (!incReality && !incDirect && !incCDN && !incPlain) {
+      if (!incReality && !incDirect && !incCDN && !incPlain && !incUDP) {
         err.textContent = 'Select at least one test group.';
         return;
       }
@@ -8857,6 +8871,8 @@
           include_direct: incDirect,
           include_cdn: incCDN,
           include_plain: incPlain,
+          include_udp: incUDP,
+          reality_snis: incReality ? realitySNIs : [],
         });
         $('dlab-dialog').close();
         selectTab('directlab', false);

@@ -1,10 +1,13 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Nima786/portbridge/internal/engine"
 )
@@ -100,6 +104,8 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 		IncludeDirect:  true,
 		IncludeCDN:     true,
 		IncludePlain:   true,
+		IncludeUDP:     true,
+		RealitySNIs:    []string{"www.speedtest.net", "dl.google.com"},
 	}, confDir)
 	if err != nil {
 		t.Fatalf("StartDirectLab: %v", err)
@@ -107,14 +113,18 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	if !st.Active || st.SessionID != "lab_test01" {
 		t.Fatalf("unexpected status: %+v", st)
 	}
-	if len(st.Configs) < 16 {
-		t.Fatalf("expected >= 16 generated test configs across all 4 groups, got %d", len(st.Configs))
+	if len(st.Configs) < 26 {
+		t.Fatalf("expected >= 26 generated test configs across all 5 groups + XHTTP packet-up, got %d", len(st.Configs))
+	}
+	if len(st.OpenUDPPorts) < 5 {
+		t.Fatalf("expected >= 5 open UDP ports (4 mKCP + SS), got %v", st.OpenUDPPorts)
 	}
 	if !strings.HasPrefix(st.GuestURL, "https://cf-test.example.com") || !strings.HasSuffix(st.GuestURL, "/lab/tok_guest_123456") {
 		t.Fatalf("expected GuestURL to prefer CF CDN domain, got %q", st.GuestURL)
 	}
 
-	// Verify isolated xray.json contains inbounds + anti-abuse blackhole rules.
+	// Verify isolated xray.json contains inbounds + anti-abuse blackhole rules +
+	// PROXY protocol passthrough + custom Reality SNIs + all 4 UDP mKCP headers.
 	cfgRaw, err := os.ReadFile(capturedCfgPath)
 	if err != nil {
 		t.Fatalf("read generated xray.json: %v", err)
@@ -123,8 +133,17 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	if err := json.Unmarshal(cfgRaw, &parsed); err != nil {
 		t.Fatalf("generated xray.json is invalid JSON: %v", err)
 	}
-	if !strings.Contains(string(cfgRaw), `"bittorrent"`) || !strings.Contains(string(cfgRaw), `"blackhole"`) {
-		t.Fatalf("expected anti-abuse routing rules in xray.json")
+	cfgText := string(cfgRaw)
+	for _, want := range []string{
+		`"bittorrent"`, `"blackhole"`,
+		`"acceptProxyProtocol": true`, `"xver": 1`,
+		`"www.speedtest.net"`, `"dl.google.com"`,
+		`"network": "kcp"`, `"wireguard"`, `"dtls"`, `"wechat-video"`, `"srtp"`,
+		`"c02b-reality-xhttp-pktup"`, `"c09b-direct-tls-xhttp-pktup"`, `"c15b-cf-cdn-xhttp-pktup"`,
+	} {
+		if !strings.Contains(cfgText, want) {
+			t.Fatalf("expected %s in generated xray.json", want)
+		}
 	}
 
 	// Verify ephemeral cert & key exist inside isolated workDir before stop.
@@ -135,9 +154,15 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 		t.Fatalf("expected key.pem in isolated workDir: %v", err)
 	}
 
-	// Simulate Xray access.log traffic hits for two specific configs.
+	// Record a loopback port -> real tester IP mapping (as handleLabSNIConn does for XHTTP/gRPC),
+	// then simulate Xray access.log traffic hits for Reality TCP, Direct WS, and XHTTP packet-up.
+	directLabMu.Lock()
+	activeLab.recordLocalPeerIP(49218, "163.53.146.21")
+	directLabMu.Unlock()
+
 	logEntry := "2026/12/04 18:40:01.123456 from 5.120.44.10:51234 accepted tcp:www.gstatic.com:443 [c01-reality-tcp -> direct] email: c01-reality-tcp\n" +
-		"2026/12/04 18:40:02.456789 from 5.120.44.10:51235 accepted tcp:cp.cloudflare.com:443 [c06-direct-tls-ws -> direct] email: c06-direct-tls-ws\n"
+		"2026/12/04 18:40:02.456789 from 5.120.44.10:51235 accepted tcp:cp.cloudflare.com:443 [c06-direct-tls-ws -> direct] email: c06-direct-tls-ws\n" +
+		"2026/12/04 18:40:03.789012 from 127.0.0.1:49218 accepted tcp:cp.cloudflare.com:443 [c02-reality-xhttp -> direct] email: c02b-reality-xhttp-pktup\n"
 	if err := os.WriteFile(filepath.Join(capturedWorkDir, "access.log"), []byte(logEntry), 0o600); err != nil {
 		t.Fatalf("write mock access.log: %v", err)
 	}
@@ -151,8 +176,10 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	if err != nil || !strings.Contains(string(decodedSub), "vless://") || !strings.Contains(string(decodedSub), "vmess://") || !strings.Contains(string(decodedSub), "trojan://") || !strings.Contains(string(decodedSub), "ss://") {
 		t.Fatalf("decoded subscription missing expected protocols: %v", err)
 	}
-	if !strings.Contains(string(decodedSub), "@188.114.97.3:") {
-		t.Fatalf("expected Clean CF IP override in CF CDN URIs")
+	for _, want := range []string{"@188.114.97.3:", "mode=packet-up", "type=kcp&security=none&headerType=wireguard", "sni=www.speedtest.net"} {
+		if !strings.Contains(string(decodedSub), want) {
+			t.Fatalf("expected %q in decoded subscription URIs", want)
+		}
 	}
 	if _, ok := GetDirectLabSub("wrong-token", "5.120.44.10"); ok {
 		t.Fatalf("wrong guest token must be rejected")
@@ -161,16 +188,26 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 		t.Fatalf("TagDirectLabVisitor failed")
 	}
 
-	// Verify live status reflects working hits and visitor label.
+	// Verify live status reflects working hits, translated XHTTP real client IP, and visitor label.
 	live := GetDirectLabStatus()
-	working := map[string]bool{}
+	working := map[string]DirectLabConfigItem{}
 	for _, c := range live.Configs {
 		if c.Status == "working" {
-			working[c.ID] = true
+			working[c.ID] = c
 		}
 	}
-	if !working["c01-reality-tcp"] || !working["c06-direct-tls-ws"] || len(working) != 2 {
-		t.Fatalf("expected exactly c01-reality-tcp and c06-direct-tls-ws working, got %+v", working)
+	if _, ok := working["c01-reality-tcp"]; !ok {
+		t.Fatalf("expected c01-reality-tcp working, got %+v", working)
+	}
+	if _, ok := working["c06-direct-tls-ws"]; !ok {
+		t.Fatalf("expected c06-direct-tls-ws working, got %+v", working)
+	}
+	pkt, ok := working["c02b-reality-xhttp-pktup"]
+	if !ok || len(pkt.UniqueIPs) != 1 || pkt.UniqueIPs[0] != "163.53.146.21" {
+		t.Fatalf("expected c02b-reality-xhttp-pktup working with resolved real IP 163.53.146.21, got %+v", pkt)
+	}
+	if len(working) != 3 {
+		t.Fatalf("expected exactly 3 working configs, got %d", len(working))
 	}
 	if len(live.Visitors) != 1 || live.Visitors[0].Label != "Shiraz - MTN" || live.Visitors[0].SubFetches != 1 {
 		t.Fatalf("unexpected visitors: %+v", live.Visitors)
@@ -201,5 +238,122 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	}
 	if GetDirectLabStatus().Active {
 		t.Fatalf("expected lab inactive after StopDirectLab")
+	}
+}
+
+func TestLabProxyProtoListenerAndSNIForward(t *testing.T) {
+	// 1. Verify labProxyProtoListener extracts real client IP from PROXY v1 AND
+	// falls through cleanly for direct HTTP connections without PROXY headers.
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ppLn := newLabProxyProtoListener(rawLn)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, realClientIP(r))
+		}),
+	}
+	go func() { _ = srv.Serve(ppLn) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ppLn.Close()
+	})
+
+	// 1a. Connection with PROXY v1 header -> sees 163.53.146.21
+	c1, err := net.DialTimeout("tcp", rawLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	_, err = fmt.Fprintf(c1, "PROXY TCP4 163.53.146.21 1.2.3.4 54321 443\r\nGET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1, err := http.ReadResponse(bufio.NewReader(c1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if string(body1) != "163.53.146.21" {
+		t.Fatalf("expected realClientIP 163.53.146.21 via PROXY v1, got %q", string(body1))
+	}
+
+	// 1b. Direct plain HTTP connection without PROXY header -> falls through cleanly
+	resp2, err := http.Get("http://" + rawLn.Addr().String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if string(body2) != "127.0.0.1" {
+		t.Fatalf("expected 127.0.0.1 without PROXY header, got %q", string(body2))
+	}
+
+	// 2. Verify handleLabSNIConn prepends PROXY v1 header when proxyProto=true AND records onPeer.
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+
+	gotBackend := make(chan string, 1)
+	go func() {
+		bc, err := backendLn.Accept()
+		if err != nil {
+			return
+		}
+		defer bc.Close()
+		_ = bc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		br := bufio.NewReader(bc)
+		line, _ := br.ReadString('\n')
+		gotBackend <- line
+	}()
+
+	muxLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer muxLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gotPeer := make(chan string, 1)
+	routes := map[string]*labSNITarget{
+		"dl-test.example.com": {addr: backendLn.Addr().String(), proxyProto: true},
+	}
+	go serveLabSNIMux(ctx, muxLn, routes, nil, func(localPort int, peerIP string) {
+		if localPort > 0 {
+			gotPeer <- peerIP
+		}
+	})
+
+	go func() {
+		tc, derr := net.DialTimeout("tcp", muxLn.Addr().String(), 2*time.Second)
+		if derr != nil {
+			return
+		}
+		defer tc.Close()
+		tlsc := tls.Client(tc, &tls.Config{ServerName: "dl-test.example.com", InsecureSkipVerify: true})
+		_ = tlsc.SetDeadline(time.Now().Add(1 * time.Second))
+		_ = tlsc.Handshake()
+	}()
+
+	select {
+	case line := <-gotBackend:
+		if !strings.HasPrefix(line, "PROXY TCP4 127.0.0.1 127.0.0.1 ") {
+			t.Fatalf("expected PROXY TCP4 header sent to backend, got %q", line)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for SNI mux PROXY header")
+	}
+	select {
+	case ip := <-gotPeer:
+		if ip != "127.0.0.1" {
+			t.Fatalf("expected peer IP 127.0.0.1, got %q", ip)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for onPeer callback")
 	}
 }

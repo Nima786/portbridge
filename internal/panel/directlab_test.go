@@ -345,6 +345,8 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 		"include_direct":  true,
 		"include_cdn":     true,
 		"include_plain":   true,
+		"include_udp":     true,
+		"reality_snis":    []string{"www.speedtest.net", "dl.google.com"},
 	}, nil)
 	if code != http.StatusAccepted {
 		t.Fatalf("start directlab failed: %d %+v", code, resp)
@@ -427,6 +429,15 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 	respSub.Body.Close()
 	if respSub.StatusCode != http.StatusOK || len(subBody) < 50 {
 		t.Fatalf("guest sub failed: %d", respSub.StatusCode)
+	}
+	subPlain, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(subBody)))
+	if err != nil {
+		t.Fatalf("decode guest sub: %v", err)
+	}
+	for _, want := range []string{"type=kcp&security=none&headerType=wireguard", "mode=packet-up", "sni=www.speedtest.net"} {
+		if !strings.Contains(string(subPlain), want) {
+			t.Fatalf("expected %q in guest subscription", want)
+		}
 	}
 
 	respQR, err := anonClient.Get(ts.URL + "/lab/" + guestToken + "/qr.svg")

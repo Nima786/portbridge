@@ -3178,20 +3178,28 @@
         <div class="dlab-checks">
           <label class="check-card">
             <input type="checkbox" id="dlab-inc-reality" checked>
-            <span><strong>VLESS Reality</strong> — TCP Vision, XHTTP, gRPC on primary HTTPS port + alternate port test (no domain needed).</span>
+            <span><strong>VLESS Reality</strong> — TCP Vision, XHTTP (auto + packet-up), gRPC on primary HTTPS port + alternate port test (no domain needed).</span>
           </label>
           <label class="check-card">
             <input type="checkbox" id="dlab-inc-direct" checked>
-            <span><strong>Direct Real TLS + Live Decoy Website</strong> — VLESS Vision, WS, HTTPUpgrade, VMess-WS, XHTTP, gRPC &amp; Trojan using a DNS-only subdomain and real SSL.</span>
+            <span><strong>Direct Real TLS + Live Decoy Website</strong> — VLESS Vision, WS, HTTPUpgrade, VMess-WS, XHTTP (auto + packet-up), gRPC &amp; Trojan using a DNS-only subdomain and real SSL.</span>
           </label>
           <label class="check-card">
             <input type="checkbox" id="dlab-inc-cdn" checked>
-            <span><strong>Cloudflare CDN + Real TLS</strong> — VLESS WS, HTTPUpgrade, VMess-WS, XHTTP &amp; gRPC routed through Cloudflare's orange cloud (and serves the zero-login Guest Page even if direct IP is blocked).</span>
+            <span><strong>Cloudflare CDN + Real TLS</strong> — VLESS WS, HTTPUpgrade, VMess-WS, XHTTP (auto + packet-up) &amp; gRPC routed through Cloudflare's orange cloud (and serves the zero-login Guest Page even if direct IP is blocked).</span>
           </label>
           <label class="check-card">
             <input type="checkbox" id="dlab-inc-plain" checked>
             <span><strong>Plain / HTTP-Obfs &amp; Shadowsocks</strong> — VMess TCP + HTTP Header, VLESS WS (No TLS), and Shadowsocks-2022 baseline.</span>
           </label>
+          <label class="check-card">
+            <input type="checkbox" id="dlab-inc-udp" checked>
+            <span><strong>UDP / mKCP (Header Obfuscation)</strong> — VLESS mKCP disguised as WireGuard, DTLS, WeChat Video &amp; SRTP over UDP (for TCP-throttled cities; temp UDP rules auto-close on expiry).</span>
+          </label>
+        </div>
+        <div id="dlab-reality-wrap" class="field-block">
+          <label for="dlab-reality-snis">Custom Reality Decoy SNIs <span class="muted">(optional — up to 3 comma-separated TLS 1.3 sites; leave empty for Samsung, Apple, Microsoft)</span></label>
+          <input id="dlab-reality-snis" autocapitalize="none" spellcheck="false" placeholder="e.g. www.speedtest.net, yahoo.com, dl.google.com">
         </div>
       </fieldset>
 

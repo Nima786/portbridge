@@ -60,6 +60,7 @@ type startDirectLabRequest struct {
 	IncludeDirect  bool     `json:"include_direct"`
 	IncludeCDN     bool     `json:"include_cdn"`
 	IncludePlain   bool     `json:"include_plain"`
+	IncludeUDP     bool     `json:"include_udp"`
 	RealitySNIs    []string `json:"reality_snis,omitempty"`
 }
 
@@ -271,10 +272,26 @@ func (p *Panel) handleStartDirectLab(w http.ResponseWriter, r *http.Request, _ a
 		writeErr(w, http.StatusBadRequest, "Enter a Cloudflare CDN subdomain (or uncheck Cloudflare CDN).")
 		return
 	}
-	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain {
+	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP {
 		writeErr(w, http.StatusBadRequest, "Select at least one protocol group to test.")
 		return
 	}
+	var cleanSNIs []string
+	for _, raw := range req.RealitySNIs {
+		s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		if s == "" {
+			continue
+		}
+		if !validDomain(s) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("Invalid Reality SNI %q — enter plain hostnames like www.samsung.com.", raw))
+			return
+		}
+		cleanSNIs = append(cleanSNIs, s)
+		if len(cleanSNIs) >= 3 {
+			break
+		}
+	}
+	req.RealitySNIs = cleanSNIs
 	if req.CFZoneID != "" && !validCFID(req.CFZoneID) {
 		writeErr(w, http.StatusBadRequest, "Invalid Cloudflare zone ID.")
 		return
@@ -417,6 +434,7 @@ func (p *Panel) runStartDirectLab(
 		IncludeDirect:  req.IncludeDirect,
 		IncludeCDN:     req.IncludeCDN,
 		IncludePlain:   req.IncludePlain,
+		IncludeUDP:     req.IncludeUDP,
 		RealitySNIs:    req.RealitySNIs,
 	}
 	j.say("Starting isolated Direct Config Lab on %s (expires in %d min)...", srvName, req.TTLMinutes)

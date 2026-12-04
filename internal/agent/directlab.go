@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/Nima786/portbridge/internal/engine"
+	"github.com/Nima786/portbridge/internal/proxyproto"
 )
 
 // Cloudflare-supported HTTPS and HTTP ports (tried in priority order).
@@ -84,6 +85,7 @@ type DirectLabStartRequest struct {
 	IncludeDirect  bool     `json:"include_direct"`
 	IncludeCDN     bool     `json:"include_cdn"`
 	IncludePlain   bool     `json:"include_plain"`
+	IncludeUDP     bool     `json:"include_udp"`
 	RealitySNIs    []string `json:"reality_snis,omitempty"`
 }
 
@@ -130,6 +132,7 @@ type DirectLabStatus struct {
 	HTTPSPort    int                   `json:"https_port,omitempty"`
 	HTTPPort     int                   `json:"http_port,omitempty"`
 	OpenPorts    []int                 `json:"open_ports,omitempty"`
+	OpenUDPPorts []int                 `json:"open_udp_ports,omitempty"`
 	DirectDomain string                `json:"direct_domain,omitempty"`
 	CDNDomain    string                `json:"cdn_domain,omitempty"`
 	CleanCFIP    string                `json:"clean_cf_ip,omitempty"`
@@ -148,8 +151,9 @@ type labConfigRuntime struct {
 }
 
 type labSNITarget struct {
-	addr string
-	hits []*labConfigRuntime
+	addr       string
+	proxyProto bool
+	hits       []*labConfigRuntime
 }
 
 type directLabInstance struct {
@@ -166,6 +170,7 @@ type directLabInstance struct {
 	httpsPort    int
 	httpPort     int
 	openPorts    []int
+	openUDPPorts []int
 	directDomain string
 	cdnDomain    string
 	cleanCFIP    string
@@ -178,6 +183,9 @@ type directLabInstance struct {
 	subText      string // base64-encoded subscription payload
 	rawURIs      []string
 	visitors     map[string]*DirectLabVisitor
+
+	peerMu          sync.Mutex
+	peerByLocalPort map[int]string
 
 	cancel    context.CancelFunc
 	timer     *time.Timer
@@ -318,6 +326,25 @@ func xrayXHTTPNetwork(ver string) string {
 	}
 }
 
+// xraySupportsHTTPUpgradeProxyProto reports whether the detected xray-core
+// version supports httpupgradeSettings.acceptProxyProtocol (added in v1.8.9).
+func xraySupportsHTTPUpgradeProxyProto(ver string) bool {
+	if ver == "" {
+		return true
+	}
+	parts := strings.Split(strings.TrimPrefix(ver, "v"), ".")
+	if len(parts) < 2 {
+		return true
+	}
+	maj, _ := strconv.Atoi(parts[0])
+	min, _ := strconv.Atoi(parts[1])
+	patch := 0
+	if len(parts) >= 3 {
+		patch, _ = strconv.Atoi(parts[2])
+	}
+	return maj >= 24 || (maj == 1 && (min > 8 || (min == 8 && patch >= 9)))
+}
+
 func probeDirectLab(confDir string) DirectLabProbeInfo {
 	bin, ver := FindXrayBinary()
 	directLabMu.Lock()
@@ -373,8 +400,8 @@ func SweepStaleDirectLabs(confDir string) {
 	labFirewallSweepAll(confDir)
 }
 
-func labFirewallOpen(confDir, sessionID string, ports []int) {
-	if _, isReal := hostFor(confDir).(systemHost); !isReal || len(ports) == 0 {
+func labFirewallOpen(confDir, sessionID string, tcpPorts, udpPorts []int) {
+	if _, isReal := hostFor(confDir).(systemHost); !isReal || (len(tcpPorts) == 0 && len(udpPorts) == 0) {
 		return
 	}
 	tag := "portbridge-lab:" + sessionID
@@ -382,8 +409,12 @@ func labFirewallOpen(confDir, sessionID string, ports []int) {
 		if _, err := exec.LookPath(bin); err != nil {
 			continue
 		}
-		for _, p := range ports {
+		for _, p := range tcpPorts {
 			_, _ = hostRun(bin, "-w", "5", "-I", "INPUT", "1", "-p", "tcp", "--dport", strconv.Itoa(p),
+				"-m", "comment", "--comment", tag, "-j", "ACCEPT")
+		}
+		for _, p := range udpPorts {
+			_, _ = hostRun(bin, "-w", "5", "-I", "INPUT", "1", "-p", "udp", "--dport", strconv.Itoa(p),
 				"-m", "comment", "--comment", tag, "-j", "ACCEPT")
 		}
 	}
@@ -535,6 +566,41 @@ func allocPublicPort(preferred []int, used map[int]bool, fallbackStart int) (int
 	return p, ln, nil
 }
 
+func allocPublicUDPPort(used map[int]bool, fallbackStart int) (int, error) {
+	directLabMu.Lock()
+	mocked := labXrayMocked
+	directLabMu.Unlock()
+	if mocked {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		p := pc.LocalAddr().(*net.UDPAddr).Port
+		_ = pc.Close()
+		used[p] = true
+		return p, nil
+	}
+	for p := fallbackStart; p < fallbackStart+100; p++ {
+		if used[p] {
+			continue
+		}
+		pc, err := net.ListenPacket("udp", ":"+strconv.Itoa(p))
+		if err == nil {
+			_ = pc.Close()
+			used[p] = true
+			return p, nil
+		}
+	}
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		return 0, err
+	}
+	p := pc.LocalAddr().(*net.UDPAddr).Port
+	_ = pc.Close()
+	used[p] = true
+	return p, nil
+}
+
 // findExistingDomainCert checks standard certificate locations on a Linux
 // server (Let's Encrypt, 3X-UI, acme.sh) so manual subdomains can reuse an
 // existing valid certificate without generating a new one.
@@ -589,9 +655,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	if req.TTLSeconds > 86400 {
 		req.TTLSeconds = 86400
 	}
-	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain {
+	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP {
 		req.IncludeReality = true
 		req.IncludePlain = true
+		req.IncludeUDP = true
 		if req.DirectDomain != "" {
 			req.IncludeDirect = true
 		}
@@ -605,7 +672,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	if req.IncludeCDN && req.CDNDomain == "" {
 		req.IncludeCDN = false
 	}
-	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain {
+	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP {
 		return empty, errors.New("select at least one test group to run")
 	}
 
@@ -640,6 +707,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	cleanupOnErr := true
 	var listeners []net.Listener
 	var openedPorts []int
+	var openedUDPPorts []int
 	var guestSrv *http.Server
 	defer func() {
 		if cleanupOnErr {
@@ -792,15 +860,30 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		_ = ln3.Close()
 		ssPort = p3
 		openedPorts = append(openedPorts, ssPort)
+		openedUDPPorts = append(openedUDPPorts, ssPort)
 	}
 
-	// Start local Go HTTP server for Decoy Website + Zero-Login Guest Test Portal.
-	guestLn, err := net.Listen("tcp", "127.0.0.1:0")
+	var kcpPorts [4]int
+	if req.IncludeUDP {
+		for i := range kcpPorts {
+			kp, err := allocPublicUDPPort(usedPorts, 24500+i*10)
+			if err != nil {
+				return empty, fmt.Errorf("allocating UDP mKCP port %d: %w", i+1, err)
+			}
+			kcpPorts[i] = kp
+			openedUDPPorts = append(openedUDPPorts, kp)
+		}
+	}
+
+	// Start local Go HTTP server for Decoy Website + Zero-Login Guest Test Portal,
+	// wrapped in a PROXY protocol v1 listener so Direct TLS visits see real client IPs.
+	rawGuestLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return empty, fmt.Errorf("starting local decoy/guest server: %w", err)
 	}
+	guestLn := newLabProxyProtoListener(rawGuestLn)
 	listeners = append(listeners, guestLn)
-	guestHTTPPort := guestLn.Addr().(*net.TCPAddr).Port
+	guestHTTPPort := rawGuestLn.Addr().(*net.TCPAddr).Port
 
 	// Build isolated Xray JSON inbounds + test config list + SNI route maps.
 	pathPrefix := "/pb" + labRandHex(4)
@@ -873,8 +956,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"decryption": "none",
 			},
 			"streamSettings": map[string]any{
-				"network":  "tcp",
-				"security": "reality",
+				"network":     "tcp",
+				"security":    "reality",
+				"tcpSettings": map[string]any{"acceptProxyProtocol": true},
 				"realitySettings": map[string]any{
 					"show":        false,
 					"dest":        snis[0] + ":443",
@@ -885,9 +969,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				},
 			},
 		})
-		primaryRoutes[snis[0]] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pRTCP), hits: []*labConfigRuntime{cRTCP}}
+		primaryRoutes[snis[0]] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pRTCP), proxyProto: true, hits: []*labConfigRuntime{cRTCP}}
 
-		// 2. Reality XHTTP/SplitHTTP on primary HTTPS port (SNI #2)
+		// 2. Reality XHTTP/SplitHTTP on primary HTTPS port (SNI #2) — auto + explicit packet-up
 		if xhttpNet != "" {
 			pRXH, err := allocLoopbackPort()
 			if err != nil {
@@ -904,10 +988,32 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Port:      httpsPort,
 				SNI:       snis[1],
 				Path:      xhttpPath,
-				Recipe:    fmt.Sprintf("3X-UI: VLESS · %s · Reality · Port %d · Dest %s:443 · SNI %s · Path %s", strings.ToUpper(xhttpNet), httpsPort, snis[1], snis[1], xhttpPath),
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · %s (mode: auto) · Reality · Port %d · Dest %s:443 · SNI %s · Path %s", strings.ToUpper(xhttpNet), httpsPort, snis[1], snis[1], xhttpPath),
 				URI: fmt.Sprintf("vless://%s@%s:%d?type=%s&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&path=%s&mode=auto#%s",
 					uRXH, addrHost, httpsPort, xhttpNet, pubKey, url.QueryEscape(snis[1]), sid, url.QueryEscape(xhttpPath), url.QueryEscape(fmt.Sprintf("02-Reality-XHTTP-%d", httpsPort))),
 			})
+			rxhClients := []map[string]any{{"id": uRXH, "email": cRXH.item.ID}}
+			rxhHits := []*labConfigRuntime{cRXH}
+			if xhttpNet == "xhttp" {
+				uRXHPkt := labNewUUID()
+				pktName := fmt.Sprintf("02b-Reality-XHTTP-PacketUp-%d", httpsPort)
+				cRXHPkt := addCfg(DirectLabConfigItem{
+					ID:        "c02b-reality-xhttp-pktup",
+					Name:      pktName,
+					Category:  "reality",
+					Protocol:  "vless",
+					Transport: "xhttp",
+					Security:  "reality",
+					Port:      httpsPort,
+					SNI:       snis[1],
+					Path:      xhttpPath,
+					Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP (mode: packet-up) · Reality · Port %d · Dest %s:443 · SNI %s · Path %s", httpsPort, snis[1], snis[1], xhttpPath),
+					URI: fmt.Sprintf("vless://%s@%s:%d?type=xhttp&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&path=%s&mode=packet-up#%s",
+						uRXHPkt, addrHost, httpsPort, pubKey, url.QueryEscape(snis[1]), sid, url.QueryEscape(xhttpPath), url.QueryEscape(pktName)),
+				})
+				rxhClients = append(rxhClients, map[string]any{"id": uRXHPkt, "email": cRXHPkt.item.ID})
+				rxhHits = append(rxhHits, cRXHPkt)
+			}
 			ss := map[string]any{
 				"network":  xhttpNet,
 				"security": "reality",
@@ -930,10 +1036,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"listen":         "127.0.0.1",
 				"port":           pRXH,
 				"protocol":       "vless",
-				"settings":       map[string]any{"clients": []map[string]any{{"id": uRXH, "email": cRXH.item.ID}}, "decryption": "none"},
+				"settings":       map[string]any{"clients": rxhClients, "decryption": "none"},
 				"streamSettings": ss,
 			})
-			primaryRoutes[snis[1]] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pRXH), hits: []*labConfigRuntime{cRXH}}
+			primaryRoutes[snis[1]] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pRXH), hits: rxhHits}
 		}
 
 		// 3. Reality gRPC on primary HTTPS port (SNI #3)
@@ -1005,8 +1111,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"protocol": "vless",
 				"settings": map[string]any{"clients": []map[string]any{{"id": uRAlt, "flow": "xtls-rprx-vision", "email": cRAlt.item.ID}}, "decryption": "none"},
 				"streamSettings": map[string]any{
-					"network":  "tcp",
-					"security": "reality",
+					"network":     "tcp",
+					"security":    "reality",
+					"tcpSettings": map[string]any{"acceptProxyProtocol": true},
 					"realitySettings": map[string]any{
 						"show":        false,
 						"dest":        snis[0] + ":443",
@@ -1017,7 +1124,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 					},
 				},
 			})
-			altRoutes[snis[0]] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pRAlt), hits: []*labConfigRuntime{cRAlt}}
+			altRoutes[snis[0]] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pRAlt), proxyProto: true, hits: []*labConfigRuntime{cRAlt}}
 		}
 	}
 
@@ -1153,7 +1260,14 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		hubHits = append(hubHits, cVM)
 		numOffset++
 
-		// Add Hub + internal fallback inbounds to xray.json
+		// Add Hub + internal fallback inbounds to xray.json (with PROXY protocol v1 passthrough).
+		huPP := xraySupportsHTTPUpgradeProxyProto(xrayVer)
+		huFallback := map[string]any{"path": huPath, "dest": pHU}
+		huSettings := map[string]any{"path": huPath}
+		if huPP {
+			huFallback["xver"] = 1
+			huSettings["acceptProxyProtocol"] = true
+		}
 		inbounds = append(inbounds,
 			map[string]any{
 				"tag":      cat + "-tls-hub",
@@ -1164,15 +1278,16 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 					"clients":    hubClients,
 					"decryption": "none",
 					"fallbacks": []map[string]any{
-						{"path": wsPath, "dest": pWS},
-						{"path": huPath, "dest": pHU},
-						{"path": vmwsPath, "dest": pVMWS},
-						{"dest": guestHTTPPort},
+						{"path": wsPath, "dest": pWS, "xver": 1},
+						huFallback,
+						{"path": vmwsPath, "dest": pVMWS, "xver": 1},
+						{"dest": guestHTTPPort, "xver": 1},
 					},
 				},
 				"streamSettings": map[string]any{
-					"network":  "tcp",
-					"security": "tls",
+					"network":     "tcp",
+					"security":    "tls",
+					"tcpSettings": map[string]any{"acceptProxyProtocol": true},
 					"tlsSettings": map[string]any{
 						"serverName":   dom,
 						"alpn":         []string{"http/1.1"},
@@ -1186,7 +1301,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"port":           pWS,
 				"protocol":       "vless",
 				"settings":       map[string]any{"clients": []map[string]any{{"id": uWS, "email": cWS.item.ID}}, "decryption": "none"},
-				"streamSettings": map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": wsPath}},
+				"streamSettings": map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": wsPath, "acceptProxyProtocol": true}},
 			},
 			map[string]any{
 				"tag":            cHU.item.ID,
@@ -1194,7 +1309,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"port":           pHU,
 				"protocol":       "vless",
 				"settings":       map[string]any{"clients": []map[string]any{{"id": uHU, "email": cHU.item.ID}}, "decryption": "none"},
-				"streamSettings": map[string]any{"network": "httpupgrade", "security": "none", "httpupgradeSettings": map[string]any{"path": huPath}},
+				"streamSettings": map[string]any{"network": "httpupgrade", "security": "none", "httpupgradeSettings": huSettings},
 			},
 			map[string]any{
 				"tag":            cVM.item.ID,
@@ -1202,12 +1317,12 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"port":           pVMWS,
 				"protocol":       "vmess",
 				"settings":       map[string]any{"clients": []map[string]any{{"id": uVM, "email": cVM.item.ID}}},
-				"streamSettings": map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": vmwsPath}},
+				"streamSettings": map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": vmwsPath, "acceptProxyProtocol": true}},
 			},
 		)
-		primaryRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pHub), hits: hubHits}
+		primaryRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pHub), proxyProto: true, hits: hubHits}
 
-		// Native Real-TLS XHTTP/SplitHTTP on xhttpPort
+		// Native Real-TLS XHTTP/SplitHTTP on xhttpPort (auto + explicit packet-up)
 		if xhttpPort > 0 && xhttpNet != "" {
 			pXH, err := allocLoopbackPort()
 			if err != nil {
@@ -1225,10 +1340,32 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Port:      xhttpPort,
 				SNI:       dom,
 				Path:      xhttpPath,
-				Recipe:    fmt.Sprintf("3X-UI: VLESS · %s · Real TLS · Port %d · SNI/Host %s · Path %s", strings.ToUpper(xhttpNet), xhttpPort, dom, xhttpPath),
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · %s (mode: auto) · Real TLS · Port %d · SNI/Host %s · Path %s", strings.ToUpper(xhttpNet), xhttpPort, dom, xhttpPath),
 				URI: fmt.Sprintf("vless://%s@%s:%d?type=%s&security=tls&sni=%s&host=%s&path=%s&mode=auto&fp=chrome%s#%s",
 					uXH, connectHost, xhttpPort, xhttpNet, url.QueryEscape(dom), url.QueryEscape(dom), url.QueryEscape(xhttpPath), insecureQ, url.QueryEscape(xhName)),
 			})
+			xhClients := []map[string]any{{"id": uXH, "email": cXH.item.ID}}
+			xhHits := []*labConfigRuntime{cXH}
+			if xhttpNet == "xhttp" {
+				uXHPkt := labNewUUID()
+				pktName := fmt.Sprintf("%02db-%s-XHTTP-PacketUp-%d", numOffset, labelPrefix, xhttpPort)
+				cXHPkt := addCfg(DirectLabConfigItem{
+					ID:        fmt.Sprintf("c%02db-%s-xhttp-pktup", numOffset, cat),
+					Name:      pktName,
+					Category:  cat,
+					Protocol:  "vless",
+					Transport: "xhttp",
+					Security:  "tls",
+					Port:      xhttpPort,
+					SNI:       dom,
+					Path:      xhttpPath,
+					Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP (mode: packet-up) · Real TLS · Port %d · SNI/Host %s · Path %s", xhttpPort, dom, xhttpPath),
+					URI: fmt.Sprintf("vless://%s@%s:%d?type=xhttp&security=tls&sni=%s&host=%s&path=%s&mode=packet-up&fp=chrome%s#%s",
+						uXHPkt, connectHost, xhttpPort, url.QueryEscape(dom), url.QueryEscape(dom), url.QueryEscape(xhttpPath), insecureQ, url.QueryEscape(pktName)),
+				})
+				xhClients = append(xhClients, map[string]any{"id": uXHPkt, "email": cXHPkt.item.ID})
+				xhHits = append(xhHits, cXHPkt)
+			}
 			ss := map[string]any{
 				"network":  xhttpNet,
 				"security": "tls",
@@ -1248,10 +1385,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"listen":         "127.0.0.1",
 				"port":           pXH,
 				"protocol":       "vless",
-				"settings":       map[string]any{"clients": []map[string]any{{"id": uXH, "email": cXH.item.ID}}, "decryption": "none"},
+				"settings":       map[string]any{"clients": xhClients, "decryption": "none"},
 				"streamSettings": ss,
 			})
-			xhttpRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pXH), hits: []*labConfigRuntime{cXH}}
+			xhttpRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pXH), hits: xhHits}
 			numOffset++
 		}
 
@@ -1326,11 +1463,12 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"protocol": "trojan",
 				"settings": map[string]any{
 					"clients":   []map[string]any{{"password": trPass, "email": cTr.item.ID}},
-					"fallbacks": []map[string]any{{"dest": guestHTTPPort}},
+					"fallbacks": []map[string]any{{"dest": guestHTTPPort, "xver": 1}},
 				},
 				"streamSettings": map[string]any{
-					"network":  "tcp",
-					"security": "tls",
+					"network":     "tcp",
+					"security":    "tls",
+					"tcpSettings": map[string]any{"acceptProxyProtocol": true},
 					"tlsSettings": map[string]any{
 						"serverName":   dom,
 						"alpn":         []string{"http/1.1"},
@@ -1338,7 +1476,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 					},
 				},
 			})
-			altRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pTr), hits: []*labConfigRuntime{cTr}}
+			altRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pTr), proxyProto: true, hits: []*labConfigRuntime{cTr}}
 		}
 		return nil
 	}
@@ -1478,6 +1616,65 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		})
 	}
 
+	// ---- Group E: UDP mKCP with Header Obfuscation ----
+	if req.IncludeUDP {
+		type kcpVariant struct {
+			id      string
+			num     int
+			hdrType string
+			label   string
+		}
+		variants := []kcpVariant{
+			{id: "c20-udp-mkcp-wg", num: 20, hdrType: "wireguard", label: "WireGuard"},
+			{id: "c21-udp-mkcp-dtls", num: 21, hdrType: "dtls", label: "DTLS"},
+			{id: "c22-udp-mkcp-wechat", num: 22, hdrType: "wechat-video", label: "WeChat"},
+			{id: "c23-udp-mkcp-srtp", num: 23, hdrType: "srtp", label: "SRTP"},
+		}
+		for i, v := range variants {
+			kp := kcpPorts[i]
+			uKCP := labNewUUID()
+			seed := labRandHex(6)
+			kName := fmt.Sprintf("%02d-UDP-mKCP-%s-%d", v.num, v.label, kp)
+			cKCP := addCfg(DirectLabConfigItem{
+				ID:        v.id,
+				Name:      kName,
+				Category:  "udp-mkcp",
+				Protocol:  "vless",
+				Transport: "kcp-" + v.hdrType,
+				Security:  "none",
+				Port:      kp,
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · mKCP (UDP) · Header %s (%s) · Seed %s · No TLS · Port %d", v.label, v.hdrType, seed, kp),
+				URI: fmt.Sprintf("vless://%s@%s:%d?type=kcp&security=none&headerType=%s&seed=%s#%s",
+					uKCP, addrHost, kp, url.QueryEscape(v.hdrType), url.QueryEscape(seed), url.QueryEscape(kName)),
+			})
+			inbounds = append(inbounds, map[string]any{
+				"tag":      cKCP.item.ID,
+				"listen":   "0.0.0.0",
+				"port":     kp,
+				"protocol": "vless",
+				"settings": map[string]any{
+					"clients":    []map[string]any{{"id": uKCP, "email": cKCP.item.ID}},
+					"decryption": "none",
+				},
+				"streamSettings": map[string]any{
+					"network":  "kcp",
+					"security": "none",
+					"kcpSettings": map[string]any{
+						"mtu":              1350,
+						"tti":              20,
+						"uplinkCapacity":   12,
+						"downlinkCapacity": 100,
+						"congestion":       false,
+						"readBufferSize":   2,
+						"writeBufferSize":  2,
+						"header":           map[string]any{"type": v.hdrType},
+						"seed":             seed,
+					},
+				},
+			})
+		}
+	}
+
 	// Build complete isolated xray.json with anti-abuse routing (blocks private IPs & BitTorrent).
 	xrayCfg := map[string]any{
 		"log": map[string]any{
@@ -1545,33 +1742,35 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 
 	now := time.Now().UTC()
 	inst := &directLabInstance{
-		confDir:      confDir,
-		sessionID:    req.SessionID,
-		guestToken:   req.GuestToken,
-		workDir:      workDir,
-		accessLog:    accessLogPath,
-		startedAt:    now,
-		expiresAt:    now.Add(time.Duration(req.TTLSeconds) * time.Second),
-		xrayPath:     xrayBin,
-		xrayVersion:  xrayVer,
-		httpsPort:    httpsPort,
-		httpPort:     plainHTTPPort,
-		openPorts:    openedPorts,
-		directDomain: req.DirectDomain,
-		cdnDomain:    req.CDNDomain,
-		cleanCFIP:    req.CleanCFIP,
-		certSource:   certSource,
-		guestURL:     guestURL,
-		subURL:       subURL,
-		notes:        notes,
-		configs:      cfgs,
-		byID:         byID,
-		subText:      subText,
-		rawURIs:      rawURIs,
-		visitors:     map[string]*DirectLabVisitor{},
-		cancel:       cancel,
-		listeners:    listeners,
-		xrayCmd:      xrayCmd,
+		confDir:         confDir,
+		sessionID:       req.SessionID,
+		guestToken:      req.GuestToken,
+		workDir:         workDir,
+		accessLog:       accessLogPath,
+		startedAt:       now,
+		expiresAt:       now.Add(time.Duration(req.TTLSeconds) * time.Second),
+		xrayPath:        xrayBin,
+		xrayVersion:     xrayVer,
+		httpsPort:       httpsPort,
+		httpPort:        plainHTTPPort,
+		openPorts:       openedPorts,
+		openUDPPorts:    openedUDPPorts,
+		directDomain:    req.DirectDomain,
+		cdnDomain:       req.CDNDomain,
+		cleanCFIP:       req.CleanCFIP,
+		certSource:      certSource,
+		guestURL:        guestURL,
+		subURL:          subURL,
+		notes:           notes,
+		configs:         cfgs,
+		byID:            byID,
+		subText:         subText,
+		rawURIs:         rawURIs,
+		visitors:        map[string]*DirectLabVisitor{},
+		peerByLocalPort: map[int]string{},
+		cancel:          cancel,
+		listeners:       listeners,
+		xrayCmd:         xrayCmd,
 	}
 
 	// Start local Decoy Website + Zero-Login Guest Test Portal on guestLn.
@@ -1593,23 +1792,23 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	if defaultPrimary == nil && len(snis) > 0 {
 		defaultPrimary = primaryRoutes[snis[0]]
 	}
-	go serveLabSNIMux(ctx, httpsLn, primaryRoutes, defaultPrimary)
+	go serveLabSNIMux(ctx, httpsLn, primaryRoutes, defaultPrimary, inst.recordLocalPeerIP)
 	if xhttpLn != nil {
-		go serveLabSNIMux(ctx, xhttpLn, xhttpRoutes, xhttpRoutes[req.DirectDomain])
+		go serveLabSNIMux(ctx, xhttpLn, xhttpRoutes, xhttpRoutes[req.DirectDomain], inst.recordLocalPeerIP)
 	}
 	if grpcLn != nil {
-		go serveLabSNIMux(ctx, grpcLn, grpcRoutes, grpcRoutes[req.DirectDomain])
+		go serveLabSNIMux(ctx, grpcLn, grpcRoutes, grpcRoutes[req.DirectDomain], inst.recordLocalPeerIP)
 	}
 	if altTLSLn != nil {
 		defAlt := altRoutes[req.DirectDomain]
 		if defAlt == nil && len(snis) > 0 {
 			defAlt = altRoutes[snis[0]]
 		}
-		go serveLabSNIMux(ctx, altTLSLn, altRoutes, defAlt)
+		go serveLabSNIMux(ctx, altTLSLn, altRoutes, defAlt, inst.recordLocalPeerIP)
 	}
 
 	// Open temporary firewall ports (real Linux root host only; no-op in tests).
-	labFirewallOpen(confDir, req.SessionID, openedPorts)
+	labFirewallOpen(confDir, req.SessionID, openedPorts, openedUDPPorts)
 
 	// Schedule guaranteed agent-side self-destruct timer (even if panel disconnects!).
 	inst.timer = time.AfterFunc(time.Duration(req.TTLSeconds)*time.Second, func() {
@@ -1753,9 +1952,31 @@ func (inst *directLabInstance) recordVisitor(ip, label string, subFetch bool) {
 	}
 }
 
+func (inst *directLabInstance) recordLocalPeerIP(localPort int, peerIP string) {
+	if localPort <= 0 || peerIP == "" {
+		return
+	}
+	inst.peerMu.Lock()
+	if inst.peerByLocalPort == nil {
+		inst.peerByLocalPort = map[int]string{}
+	}
+	inst.peerByLocalPort[localPort] = peerIP
+	inst.peerMu.Unlock()
+}
+
+func (inst *directLabInstance) lookupLocalPeerIP(localPort int) string {
+	if localPort <= 0 {
+		return ""
+	}
+	inst.peerMu.Lock()
+	ip := inst.peerByLocalPort[localPort]
+	inst.peerMu.Unlock()
+	return ip
+}
+
 var (
 	xrayAccessEmailRe = regexp.MustCompile(`email:\s*([A-Za-z0-9._-]+)`)
-	xrayAccessFromRe  = regexp.MustCompile(`from\s+(?:tcp:|udp:)?(\[[^\]]+\]|[^:\s]+):[0-9]+`)
+	xrayAccessFromRe  = regexp.MustCompile(`from\s+(?:tcp:|udp:)?(\[[^\]]+\]|[^:\s]+):([0-9]+)`)
 )
 
 func (inst *directLabInstance) parseAccessLogLocked() map[string]struct {
@@ -1787,8 +2008,15 @@ func (inst *directLabInstance) parseAccessLogLocked() map[string]struct {
 		id := em[1]
 		cur := out[id]
 		cur.hits++
-		if fm := xrayAccessFromRe.FindStringSubmatch(line); len(fm) == 2 {
+		if fm := xrayAccessFromRe.FindStringSubmatch(line); len(fm) == 3 {
 			ip := strings.Trim(fm[1], "[]")
+			if ip == "127.0.0.1" || ip == "::1" {
+				if lport, perr := strconv.Atoi(fm[2]); perr == nil {
+					if realIP := inst.lookupLocalPeerIP(lport); realIP != "" {
+						ip = realIP
+					}
+				}
+			}
 			if ip != "" && !slices.Contains(cur.ips, ip) && len(cur.ips) < 32 {
 				cur.ips = append(cur.ips, ip)
 			}
@@ -1847,6 +2075,7 @@ func (inst *directLabInstance) snapshot() DirectLabStatus {
 		HTTPSPort:    inst.httpsPort,
 		HTTPPort:     inst.httpPort,
 		OpenPorts:    append([]int(nil), inst.openPorts...),
+		OpenUDPPorts: append([]int(nil), inst.openUDPPorts...),
 		DirectDomain: inst.directDomain,
 		CDNDomain:    inst.cdnDomain,
 		CleanCFIP:    inst.cleanCFIP,
@@ -2111,7 +2340,7 @@ func (c *labPrefixConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
-func serveLabSNIMux(ctx context.Context, ln net.Listener, routes map[string]*labSNITarget, fallback *labSNITarget) {
+func serveLabSNIMux(ctx context.Context, ln net.Listener, routes map[string]*labSNITarget, fallback *labSNITarget, onPeer func(localPort int, peerIP string)) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -2120,11 +2349,11 @@ func serveLabSNIMux(ctx context.Context, ln net.Listener, routes map[string]*lab
 			}
 			continue
 		}
-		go handleLabSNIConn(ctx, conn, routes, fallback)
+		go handleLabSNIConn(ctx, conn, routes, fallback, onPeer)
 	}
 }
 
-func handleLabSNIConn(ctx context.Context, conn net.Conn, routes map[string]*labSNITarget, fallback *labSNITarget) {
+func handleLabSNIConn(ctx context.Context, conn net.Conn, routes map[string]*labSNITarget, fallback *labSNITarget, onPeer func(localPort int, peerIP string)) {
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
 	sni, peeked, err := peekLabClientHelloSNI(conn)
@@ -2150,6 +2379,25 @@ func handleLabSNIConn(ctx context.Context, conn net.Conn, routes map[string]*lab
 	}
 	defer up.Close()
 
+	// Record local loopback ephemeral port -> real peer IP so XHTTP & gRPC
+	// access.log lines (which cannot use TCP PROXY protocol headers) still
+	// show the tester's true ISP IP in the live scorecard.
+	if onPeer != nil {
+		if la, ok := up.LocalAddr().(*net.TCPAddr); ok && la != nil {
+			if host, _, herr := net.SplitHostPort(conn.RemoteAddr().String()); herr == nil && host != "" {
+				onPeer(la.Port, host)
+			}
+		}
+	}
+
+	// Send PROXY protocol v1 header for inbounds configured with acceptProxyProtocol.
+	if target.proxyProto {
+		hdr := proxyproto.Header(proxyproto.V1, proxyproto.AddrsOf(conn))
+		if _, werr := up.Write(hdr); werr != nil {
+			return
+		}
+	}
+
 	client := &labPrefixConn{Conn: conn, buf: peeked}
 	done := make(chan struct{}, 2)
 	go func() {
@@ -2170,6 +2418,119 @@ func handleLabSNIConn(ctx context.Context, conn net.Conn, routes map[string]*lab
 	case <-done:
 	case <-ctx.Done():
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Optional PROXY Protocol v1 Listener for Local Decoy & Guest HTTP Server
+// ---------------------------------------------------------------------------
+
+type labProxyProtoConn struct {
+	net.Conn
+	br         *bufio.Reader
+	remoteAddr net.Addr
+}
+
+func (c *labProxyProtoConn) Read(p []byte) (int, error) {
+	return c.br.Read(p)
+}
+
+func (c *labProxyProtoConn) RemoteAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return c.remoteAddr
+	}
+	return c.Conn.RemoteAddr()
+}
+
+// labProxyProtoListener parses an optional PROXY protocol v1 header line before
+// net/http inspects RemoteAddr(), while passing non-PROXY connections straight
+// through untouched.
+type labProxyProtoListener struct {
+	net.Listener
+	ready   chan net.Conn
+	done    chan struct{}
+	closeMu sync.Mutex
+	closed  bool
+}
+
+func newLabProxyProtoListener(inner net.Listener) *labProxyProtoListener {
+	l := &labProxyProtoListener{
+		Listener: inner,
+		ready:    make(chan net.Conn, 64),
+		done:     make(chan struct{}),
+	}
+	go l.acceptLoop()
+	return l
+}
+
+func (l *labProxyProtoListener) closeDone() {
+	l.closeMu.Lock()
+	if !l.closed {
+		l.closed = true
+		close(l.done)
+	}
+	l.closeMu.Unlock()
+}
+
+func (l *labProxyProtoListener) acceptLoop() {
+	defer l.closeDone()
+	for {
+		raw, err := l.Listener.Accept()
+		if err != nil {
+			return
+		}
+		go func(c net.Conn) {
+			wrapped := wrapLabProxyProtoConn(c)
+			select {
+			case l.ready <- wrapped:
+			case <-l.done:
+				_ = wrapped.Close()
+			}
+		}(raw)
+	}
+}
+
+func (l *labProxyProtoListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ready:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *labProxyProtoListener) Close() error {
+	l.closeDone()
+	err := l.Listener.Close()
+	for {
+		select {
+		case c := <-l.ready:
+			_ = c.Close()
+		default:
+			return err
+		}
+	}
+}
+
+func wrapLabProxyProtoConn(raw net.Conn) net.Conn {
+	br := bufio.NewReader(raw)
+	_ = raw.SetReadDeadline(time.Now().Add(3 * time.Second))
+	peek, err := br.Peek(6)
+	var override net.Addr
+	if err == nil && string(peek) == "PROXY " {
+		line, lerr := br.ReadSlice('\n')
+		if lerr == nil && len(line) <= 108 {
+			fields := strings.Fields(strings.TrimRight(string(line), "\r\n"))
+			if len(fields) >= 6 && (fields[1] == "TCP4" || fields[1] == "TCP6") {
+				ip := net.ParseIP(fields[2])
+				port, perr := strconv.Atoi(fields[4])
+				if ip != nil && perr == nil && port >= 0 && port <= 65535 {
+					override = &net.TCPAddr{IP: ip, Port: port}
+				}
+			}
+		}
+	}
+	_ = raw.SetReadDeadline(time.Time{})
+	return &labProxyProtoConn{Conn: raw, br: br, remoteAddr: override}
 }
 
 // peekLabClientHelloSNI reads a single TLS record header + payload and parses
