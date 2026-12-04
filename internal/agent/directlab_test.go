@@ -219,7 +219,7 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 		t.Fatalf("decoded subscription missing expected protocols: %v", err)
 	}
 	for _, want := range []string{
-		"@188.114.97.3:", "mode=packet-up", "type=kcp&security=none&headerType=wireguard",
+		"@188.114.97.3:", "mode=packet-up", "encryption=none&type=kcp&security=none&headerType=wireguard",
 		"sni=www.speedtest.net", "mode=stream-up", "downloadSettings",
 		"fragment=10-20%2C10-20%2Ctlshello",
 		"hy2://", "obfs=salamander", "mport=31000-31099", "tuic://", "anytls://",

@@ -1786,10 +1786,14 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			}
 			fmQuery := ""
 			if useFinalMask {
+				// finalmask.udp applies masks from index 0 (innermost) to last (outermost).
+				// Putting seed (AES-128-GCM) first and fake header (wireguard/dtls/wechat/srtp)
+				// second puts the protocol header at byte 0 of the UDP packet — matching
+				// classic Xray <= 26.5 kcpSettings (header + seed) bit-for-bit on the wire!
 				fmObj := map[string]any{
 					"udp": []map[string]any{
-						{"type": "mkcp-legacy", "settings": map[string]any{"header": v.fmHdr}},
 						{"type": "mkcp-legacy", "settings": map[string]any{"value": seed}},
+						{"type": "mkcp-legacy", "settings": map[string]any{"header": v.fmHdr}},
 					},
 				}
 				ss["finalmask"] = fmObj
@@ -1809,7 +1813,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Security:  "none",
 				Port:      kp,
 				Recipe:    fmt.Sprintf("3X-UI: VLESS · mKCP (UDP) · Header %s (%s) · Seed %s · No TLS · Port %d", v.label, v.hdrType, seed, kp),
-				URI: fmt.Sprintf("vless://%s@%s:%d?type=kcp&security=none&headerType=%s&seed=%s%s#%s",
+				URI: fmt.Sprintf("vless://%s@%s:%d?encryption=none&type=kcp&security=none&headerType=%s&seed=%s%s#%s",
 					uKCP, addrHost, kp, url.QueryEscape(v.hdrType), url.QueryEscape(seed), fmQuery, url.QueryEscape(kName)),
 			})
 			inbounds = append(inbounds, map[string]any{
