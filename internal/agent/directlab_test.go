@@ -110,7 +110,7 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	if len(st.Configs) < 16 {
 		t.Fatalf("expected >= 16 generated test configs across all 4 groups, got %d", len(st.Configs))
 	}
-	if !strings.Contains(st.GuestURL, "cf-test.example.com/lab/tok_guest_123456") {
+	if !strings.HasPrefix(st.GuestURL, "https://cf-test.example.com") || !strings.HasSuffix(st.GuestURL, "/lab/tok_guest_123456") {
 		t.Fatalf("expected GuestURL to prefer CF CDN domain, got %q", st.GuestURL)
 	}
 
