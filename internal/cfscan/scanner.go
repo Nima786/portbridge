@@ -399,19 +399,28 @@ func ExpandCandidates(customRaw []string, targetCount int) []string {
 	// If more samples were requested than distinct CIDRs (e.g. Deep 160-IP scan),
 	// keep drawing fresh random hosts across all CIDRs in round-robin passes.
 	if len(cidrs) > 0 && len(out) < targetCount {
-		maxRounds := 12
+		maxRounds := targetCount + 16
+		emptyRounds := 0
 		for round := 0; round < maxRounds && len(out) < targetCount; round++ {
 			addedAny := false
 			for _, c := range cidrs {
 				if len(out) >= targetCount {
 					break
 				}
-				if sampled, ok := sampleIPFromCIDR(c); ok && add(sampled) {
-					addedAny = true
+				for tries := 0; tries < 8; tries++ {
+					if sampled, ok := sampleIPFromCIDR(c); ok && add(sampled) {
+						addedAny = true
+						break
+					}
 				}
 			}
 			if !addedAny {
-				break
+				emptyRounds++
+				if emptyRounds >= 3 {
+					break
+				}
+			} else {
+				emptyRounds = 0
 			}
 		}
 	}
