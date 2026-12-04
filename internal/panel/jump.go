@@ -811,7 +811,10 @@ func (p *Panel) reconnectServer(ctx context.Context, srv Server) ReconnectResult
 	noteFailure := func(routeName string, ferr error) {
 		msg := ferr.Error()
 		steps = append(steps, ReconnectStep{Route: routeName, OK: false, Detail: plainAgentError(ferr)})
-		if strings.Contains(msg, "does not match the saved fingerprint") || strings.Contains(msg, "401") || strings.Contains(msg, "no longer accepts") {
+		if strings.Contains(msg, "does not match the saved fingerprint") ||
+			strings.Contains(msg, "401 unauthorized") ||
+			strings.Contains(msg, "rejected the panel's token") ||
+			strings.Contains(msg, "no longer accepts") {
 			sawAuthOrCertMismatch = true
 		}
 	}
