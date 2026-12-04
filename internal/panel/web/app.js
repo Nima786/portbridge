@@ -8747,19 +8747,17 @@
     box.textContent = 'Inspecting server for Xray-core and free HTTPS ports…';
     try {
       const info = await api('POST', '/api/directlab/probe', { server_id: srvID });
+      const xrNote = info.xray_found
+        ? `Xray ${info.xray_version || 'detected'} ready`
+        : 'Xray auto-downloads (~16 MB once)';
       const sbNote = info.singbox_found
         ? `sing-box ${info.singbox_version || 'detected'} ready`
-        : 'sing-box auto-installs if Next-Gen checked';
-      if (!info.xray_found) {
-        box.className = 'dlab-probe-box is-bad small';
-        box.textContent = `Xray-core was not found on this server (expected 3X-UI /usr/local/x-ui/bin/xray-* or /usr/local/bin/xray). You can still run Next-Gen QUIC/AnyTLS only (${sbNote}) or install 3X-UI/Xray first.`;
-        return;
-      }
+        : 'sing-box auto-downloads if Next-Gen checked';
       box.className = 'dlab-probe-box is-ok small';
       const p443 = info.port_443_free
         ? 'Port 443 is FREE (ideal — Reality + Direct Real TLS + Decoy Website + CF CDN will all share :443!)'
         : `Port 443 is used${info.port_443_owner ? ' by ' + info.port_443_owner : ''} — lab will use free Cloudflare HTTPS port ${(info.free_cf_https && info.free_cf_https[0]) || 8443} safely without touching live services.`;
-      box.textContent = `Ready · Xray ${info.xray_version || 'detected'} · ${sbNote} · ${p443}`;
+      box.textContent = `Ready · ${xrNote} · ${sbNote} · ${p443}`;
     } catch (e) {
       box.className = 'dlab-probe-box is-bad small';
       box.textContent = e.message;

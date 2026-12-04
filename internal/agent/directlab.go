@@ -9,6 +9,7 @@ package agent
 // processes, or firewall rules when the session expires or is stopped.
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"context"
@@ -216,10 +217,16 @@ type directLabInstance struct {
 	stopped    bool
 }
 
+const (
+	xrayCachedPath      = "/var/lib/portbridge/bin/xray"
+	xrayFallbackVersion = "26.11.9"
+)
+
 var (
 	directLabMu   sync.Mutex
 	activeLab     *directLabInstance
 	labXrayStart  = defaultLabXrayStart
+	labXrayEnsure = defaultEnsureXrayBinary
 	labXrayMocked bool
 )
 
@@ -228,18 +235,24 @@ var (
 func SetLabXrayStartForTest(fn func(ctx context.Context, xrayBin, cfgPath string) (*exec.Cmd, error)) func() {
 	directLabMu.Lock()
 	prev := labXrayStart
+	prevEnsure := labXrayEnsure
 	prevMock := labXrayMocked
 	if fn != nil {
 		labXrayStart = fn
+		labXrayEnsure = func(_ context.Context, _ string) (string, string, error) {
+			return "xray", "25.1.1", nil
+		}
 		labXrayMocked = true
 	} else {
 		labXrayStart = defaultLabXrayStart
+		labXrayEnsure = defaultEnsureXrayBinary
 		labXrayMocked = false
 	}
 	directLabMu.Unlock()
 	return func() {
 		directLabMu.Lock()
 		labXrayStart = prev
+		labXrayEnsure = prevEnsure
 		labXrayMocked = prevMock
 		directLabMu.Unlock()
 	}
@@ -273,7 +286,8 @@ func defaultLabXrayStart(ctx context.Context, xrayBin, cfgPath string) (*exec.Cm
 	}
 }
 
-// FindXrayBinary locates an installed xray-core binary (3X-UI, Marzban, or system).
+// FindXrayBinary locates an installed xray-core binary (3X-UI, Marzban, system,
+// or PortBridge's own cached binary at /var/lib/portbridge/bin/xray).
 func FindXrayBinary() (string, string) {
 	candidates := []string{
 		"/usr/local/x-ui/bin/xray-linux-" + runtime.GOARCH,
@@ -282,6 +296,7 @@ func FindXrayBinary() (string, string) {
 		"/usr/local/bin/xray",
 		"/usr/bin/xray",
 		"/var/lib/marzban/xray-core/xray",
+		xrayCachedPath,
 	}
 	if matches, err := filepath.Glob("/usr/local/x-ui/bin/xray*"); err == nil {
 		candidates = append(candidates, matches...)
@@ -304,6 +319,147 @@ func FindXrayBinary() (string, string) {
 		}
 	}
 	return "", ""
+}
+
+// defaultEnsureXrayBinary returns an existing xray-core binary or automatically
+// downloads the official XTLS/Xray-core Linux amd64/arm64 release into
+// /var/lib/portbridge/bin/xray (pure Go zip extraction, zero external packages).
+func defaultEnsureXrayBinary(ctx context.Context, confDir string) (string, string, error) {
+	if bin, ver := FindXrayBinary(); bin != "" {
+		return bin, ver, nil
+	}
+	if _, isReal := hostFor(confDir).(systemHost); !isReal || runtime.GOOS != "linux" {
+		return "", "", errors.New("xray-core binary not found")
+	}
+	var assetArch string
+	switch runtime.GOARCH {
+	case "amd64":
+		assetArch = "64"
+	case "arm64":
+		assetArch = "arm64-v8a"
+	default:
+		return "", "", fmt.Errorf("automatic xray-core download is only supported on linux amd64/arm64 (got %s)", runtime.GOARCH)
+	}
+
+	ver := latestXrayVersion(ctx)
+	if ver == "" {
+		ver = xrayFallbackVersion
+	}
+	dlURL := fmt.Sprintf("https://github.com/XTLS/Xray-core/releases/download/v%s/Xray-linux-%s.zip", ver, assetArch)
+
+	dctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dctx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", "portbridge-directlab")
+	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("downloading xray-core v%s: %w", ver, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("downloading xray-core v%s returned HTTP %d", ver, resp.StatusCode)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(xrayCachedPath), 0o755); err != nil {
+		return "", "", err
+	}
+	tmpZip := xrayCachedPath + ".zip." + labRandHex(4)
+	defer os.Remove(tmpZip)
+	zf, err := os.OpenFile(tmpZip, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", "", err
+	}
+	_, copyErr := io.Copy(zf, io.LimitReader(resp.Body, 80<<20))
+	closeErr := zf.Close()
+	if copyErr != nil {
+		return "", "", fmt.Errorf("saving xray-core archive: %w", copyErr)
+	}
+	if closeErr != nil {
+		return "", "", closeErr
+	}
+
+	tmpBin := xrayCachedPath + ".tmp." + labRandHex(4)
+	defer os.Remove(tmpBin)
+	if err := extractXrayFromZip(tmpZip, tmpBin); err != nil {
+		return "", "", fmt.Errorf("extracting xray-core archive: %w", err)
+	}
+	if err := os.Chmod(tmpBin, 0o755); err != nil {
+		return "", "", err
+	}
+	if err := os.Rename(tmpBin, xrayCachedPath); err != nil {
+		return "", "", err
+	}
+	gotVer := readXrayVersion(xrayCachedPath)
+	if gotVer == "" {
+		_ = os.Remove(xrayCachedPath)
+		return "", "", errors.New("downloaded xray-core binary failed version check")
+	}
+	return xrayCachedPath, gotVer, nil
+}
+
+func latestXrayVersion(ctx context.Context) string {
+	qctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(qctx, http.MethodGet, "https://api.github.com/repos/XTLS/Xray-core/releases/latest", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", "portbridge-directlab")
+	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var payload struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&payload); err != nil {
+		return ""
+	}
+	v := strings.TrimPrefix(strings.TrimSpace(payload.TagName), "v")
+	if !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(v) {
+		return ""
+	}
+	return v
+}
+
+func extractXrayFromZip(zipPath, destPath string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		if filepath.Base(f.Name) != "xray" {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		if err != nil {
+			_ = rc.Close()
+			return err
+		}
+		_, cerr := io.Copy(out, io.LimitReader(rc, 120<<20))
+		_ = rc.Close()
+		serr := out.Close()
+		if cerr != nil {
+			return cerr
+		}
+		return serr
+	}
+	return errors.New("xray binary not found inside zip archive")
 }
 
 var xrayVerRe = regexp.MustCompile(`Xray\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)`)
@@ -763,14 +919,15 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	}
 
 	needXray := req.IncludeReality || req.IncludeDirect || req.IncludeCDN || req.IncludePlain || req.IncludeUDP || req.IncludeFragment
-	xrayBin, xrayVer := FindXrayBinary()
-	if needXray && xrayBin == "" {
-		// Allow tests with overridden labXrayStart to proceed even without host xray binary.
-		if _, isReal := hostFor(confDir).(systemHost); isReal {
-			return empty, errors.New("xray-core was not found on this server (expected 3X-UI /usr/local/x-ui/bin/xray-* or /usr/local/bin/xray)")
+	var xrayBin, xrayVer string
+	if needXray {
+		ectx, ecancel := context.WithTimeout(context.Background(), 70*time.Second)
+		bin, ver, xerr := labXrayEnsure(ectx, confDir)
+		ecancel()
+		if xerr != nil {
+			return empty, fmt.Errorf("preparing xray-core on this server: %w", xerr)
 		}
-		xrayBin = "xray"
-		xrayVer = "25.1.1"
+		xrayBin, xrayVer = bin, ver
 	}
 
 	// Stop any existing session cleanly before starting a new one.

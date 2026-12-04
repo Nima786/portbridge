@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"archive/zip"
 	"bufio"
 	"context"
 	"crypto/tls"
@@ -353,6 +354,53 @@ func TestXrayMKCPLegacyVersionGate(t *testing.T) {
 		if got := xrayUsesMKCPLegacyFinalMask(tc.ver); got != tc.want {
 			t.Fatalf("xrayUsesMKCPLegacyFinalMask(%q) = %v, want %v", tc.ver, got, tc.want)
 		}
+	}
+}
+
+func TestExtractXrayFromZip(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "xray.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w1, err := zw.Create("geoip.dat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w1.Write([]byte("not-xray"))
+	w2, err := zw.Create("xray")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w2.Write([]byte("#!/bin/sh\necho Xray 26.11.9\n"))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dest := filepath.Join(dir, "extracted-xray")
+	if err := extractXrayFromZip(zipPath, dest); err != nil {
+		t.Fatalf("extractXrayFromZip: %v", err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !strings.Contains(string(got), "Xray 26.11.9") {
+		t.Fatalf("unexpected extracted binary: %q err=%v", string(got), err)
+	}
+
+	// Empty zip without xray binary must return a clear error.
+	badZip := filepath.Join(dir, "bad.zip")
+	bf, _ := os.Create(badZip)
+	bzw := zip.NewWriter(bf)
+	bw, _ := bzw.Create("README.md")
+	_, _ = bw.Write([]byte("hello"))
+	_ = bzw.Close()
+	_ = bf.Close()
+	if err := extractXrayFromZip(badZip, filepath.Join(dir, "none")); err == nil {
+		t.Fatalf("expected error when xray binary is missing from zip")
 	}
 }
 

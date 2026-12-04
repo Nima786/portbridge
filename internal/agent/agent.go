@@ -1440,7 +1440,7 @@ func newAgentHandler(token, confDir string, allowUpdates func() bool) *http.Serv
 			writeJSONReply(w, http.StatusBadRequest, DirectLabStatus{Error: "invalid direct lab start request"})
 			return
 		}
-		extendDeadlines(w, 2*time.Minute)
+		extendDeadlines(w, 3*time.Minute)
 		st, err := StartDirectLab(req, confDir)
 		if err != nil {
 			writeJSONReply(w, http.StatusUnprocessableEntity, DirectLabStatus{Error: err.Error()})

@@ -347,11 +347,12 @@ func (p *Panel) runStartDirectLab(
 		return "", errors.New("could not read lab probe response from server")
 	}
 	needXray := req.IncludeReality || req.IncludeDirect || req.IncludeCDN || req.IncludePlain || req.IncludeUDP || req.IncludeFragment
-	if needXray && !probe.XrayFound {
-		return "", fmt.Errorf("xray-core was not found on %s (expected 3X-UI /usr/local/x-ui/bin/xray-* or /usr/local/bin/xray)", srvName)
-	}
-	if probe.XrayFound {
-		j.say("Found Xray %s on %s.", probe.XrayVersion, srvName)
+	if needXray {
+		if probe.XrayFound {
+			j.say("Found Xray %s on %s.", probe.XrayVersion, srvName)
+		} else {
+			j.say("Xray-core not installed on %s yet — agent will auto-download official Xray-core (~16 MB) automatically.", srvName)
+		}
 	}
 	if req.IncludeNextGen {
 		if probe.SingBoxFound {
