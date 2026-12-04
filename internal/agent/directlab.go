@@ -198,8 +198,9 @@ type directLabInstance struct {
 	notes          []string
 	configs        []*labConfigRuntime
 	byID           map[string]*labConfigRuntime
-	subText        string // base64-encoded main subscription payload (URI lines)
-	fragSubJSON    string // JSON array of client-side TLS Fragment profiles
+	routeGroups    [][]*labConfigRuntime
+	subText        string // base64-encoded main subscription payload (ALL configs in 1 link)
+	fragSubJSON    string // optional JSON-array fallback of client-side TLS Fragment profiles
 	rawURIs        []string
 	visitors       map[string]*DirectLabVisitor
 
@@ -363,6 +364,26 @@ func xraySupportsHTTPUpgradeProxyProto(ver string) bool {
 		patch, _ = strconv.Atoi(parts[2])
 	}
 	return maj >= 24 || (maj == 1 && (min > 8 || (min == 8 && patch >= 9)))
+}
+
+// xrayUsesMKCPLegacyFinalMask reports whether the detected xray-core version
+// migrated mKCP header & seed from kcpSettings to streamSettings.finalmask.udp
+// ("mkcp-legacy"), introduced in Xray-core v26.6.1.
+func xrayUsesMKCPLegacyFinalMask(ver string) bool {
+	if ver == "" {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(ver, "v"), ".")
+	if len(parts) < 2 {
+		return false
+	}
+	maj, _ := strconv.Atoi(parts[0])
+	min, _ := strconv.Atoi(parts[1])
+	patch := 0
+	if len(parts) >= 3 {
+		patch, _ = strconv.Atoi(parts[2])
+	}
+	return maj > 26 || (maj == 26 && (min > 6 || (min == 6 && patch >= 1)))
 }
 
 func probeDirectLab(confDir string) DirectLabProbeInfo {
@@ -972,13 +993,15 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	// Client-Side TLS Fragmentation can register dedicated UUIDs on existing
 	// inbounds without opening any extra ports.
 	var (
-		realityPubKey     string
-		realitySID        string
-		realityXHSettings map[string]any
-		directXHSettings  map[string]any
-		cdnXHSettings     map[string]any
-		directWSSettings  map[string]any
-		cdnWSSettings     map[string]any
+		realityPubKey       string
+		realitySID          string
+		realityXHSettings   map[string]any
+		tlsXHTTPHubSettings map[string]any
+		tlsXHTTPHubTarget   *labSNITarget
+		directXHSettings    map[string]any
+		cdnXHSettings       map[string]any
+		directWSSettings    map[string]any
+		cdnWSSettings       map[string]any
 	)
 	appendInboundClient := func(settings map[string]any, uuid, email string) {
 		if settings == nil {
@@ -1408,12 +1431,11 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		)
 		primaryRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pHub), proxyProto: true, hits: hubHits}
 
-		// Native Real-TLS XHTTP/SplitHTTP on xhttpPort (auto + explicit packet-up)
+		// Native Real-TLS XHTTP/SplitHTTP on xhttpPort (auto + explicit packet-up).
+		// Direct TLS and CF CDN share ONE xhttp-tls-hub inbound (backed by our SAN
+		// cert covering both domains) so XHTTP Asymmetric Dual-Path (CF upload <->
+		// Direct download) shares a single Xray XHTTP session table!
 		if xhttpPort > 0 && xhttpNet != "" {
-			pXH, err := allocLoopbackPort()
-			if err != nil {
-				return err
-			}
 			uXH := labNewUUID()
 			xhName := fmt.Sprintf("%02d-%s-XHTTP-%d", numOffset, labelPrefix, xhttpPort)
 			cXH := addCfg(DirectLabConfigItem{
@@ -1452,35 +1474,49 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				xhClients = append(xhClients, map[string]any{"id": uXHPkt, "email": cXHPkt.item.ID})
 				xhHits = append(xhHits, cXHPkt)
 			}
-			ss := map[string]any{
-				"network":  xhttpNet,
-				"security": "tls",
-				"tlsSettings": map[string]any{
-					"serverName":   dom,
-					"alpn":         []string{"h2", "http/1.1"},
-					"certificates": []map[string]any{{"certificateFile": certFile, "keyFile": keyFile}},
-				},
-			}
-			if xhttpNet == "xhttp" {
-				ss["xhttpSettings"] = map[string]any{"path": xhttpPath, "mode": "auto"}
+			if tlsXHTTPHubSettings == nil {
+				pXH, err := allocLoopbackPort()
+				if err != nil {
+					return err
+				}
+				ss := map[string]any{
+					"network":  xhttpNet,
+					"security": "tls",
+					"tlsSettings": map[string]any{
+						"alpn":         []string{"h2", "http/1.1"},
+						"certificates": []map[string]any{{"certificateFile": certFile, "keyFile": keyFile}},
+					},
+				}
+				if xhttpNet == "xhttp" {
+					ss["xhttpSettings"] = map[string]any{"path": xhttpPath, "mode": "auto"}
+				} else {
+					ss["splithttpSettings"] = map[string]any{"path": xhttpPath}
+				}
+				tlsXHTTPHubSettings = map[string]any{"clients": xhClients, "decryption": "none"}
+				inbounds = append(inbounds, map[string]any{
+					"tag":            "xhttp-tls-hub",
+					"listen":         "127.0.0.1",
+					"port":           pXH,
+					"protocol":       "vless",
+					"settings":       tlsXHTTPHubSettings,
+					"streamSettings": ss,
+				})
+				tlsXHTTPHubTarget = &labSNITarget{addr: "127.0.0.1:" + portLabel(pXH), hits: xhHits}
 			} else {
-				ss["splithttpSettings"] = map[string]any{"path": xhttpPath}
+				for _, cl := range xhClients {
+					if id, _ := cl["id"].(string); id != "" {
+						em, _ := cl["email"].(string)
+						appendInboundClient(tlsXHTTPHubSettings, id, em)
+					}
+				}
+				tlsXHTTPHubTarget.hits = append(tlsXHTTPHubTarget.hits, xhHits...)
 			}
-			xhSettingsMap := map[string]any{"clients": xhClients, "decryption": "none"}
 			if isCDN {
-				cdnXHSettings = xhSettingsMap
+				cdnXHSettings = tlsXHTTPHubSettings
 			} else {
-				directXHSettings = xhSettingsMap
+				directXHSettings = tlsXHTTPHubSettings
 			}
-			inbounds = append(inbounds, map[string]any{
-				"tag":            cXH.item.ID,
-				"listen":         "127.0.0.1",
-				"port":           pXH,
-				"protocol":       "vless",
-				"settings":       xhSettingsMap,
-				"streamSettings": ss,
-			})
-			xhttpRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pXH), hits: xhHits}
+			xhttpRoutes[dom] = tlsXHTTPHubTarget
 			numOffset++
 		}
 
@@ -1709,24 +1745,61 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	}
 
 	// ---- Group E: UDP mKCP with Header Obfuscation ----
+	// Xray >= 26.6.1 migrated mKCP header & seed from kcpSettings to
+	// streamSettings.finalmask.udp ("mkcp-legacy"). We emit the exact right
+	// server schema for the detected Xray version AND include both legacy
+	// headerType/seed and fm= params on the share URI so both Xray 25.x and
+	// Xray 26.x clients match the wire format bit-for-bit.
 	if req.IncludeUDP {
+		useFinalMask := xrayUsesMKCPLegacyFinalMask(xrayVer)
 		type kcpVariant struct {
 			id      string
 			num     int
 			hdrType string
+			fmHdr   string
 			label   string
 		}
 		variants := []kcpVariant{
-			{id: "c20-udp-mkcp-wg", num: 20, hdrType: "wireguard", label: "WireGuard"},
-			{id: "c21-udp-mkcp-dtls", num: 21, hdrType: "dtls", label: "DTLS"},
-			{id: "c22-udp-mkcp-wechat", num: 22, hdrType: "wechat-video", label: "WeChat"},
-			{id: "c23-udp-mkcp-srtp", num: 23, hdrType: "srtp", label: "SRTP"},
+			{id: "c20-udp-mkcp-wg", num: 20, hdrType: "wireguard", fmHdr: "wireguard", label: "WireGuard"},
+			{id: "c21-udp-mkcp-dtls", num: 21, hdrType: "dtls", fmHdr: "dtls", label: "DTLS"},
+			{id: "c22-udp-mkcp-wechat", num: 22, hdrType: "wechat-video", fmHdr: "wechat", label: "WeChat"},
+			{id: "c23-udp-mkcp-srtp", num: 23, hdrType: "srtp", fmHdr: "srtp", label: "SRTP"},
 		}
 		for i, v := range variants {
 			kp := kcpPorts[i]
 			uKCP := labNewUUID()
 			seed := labRandHex(6)
 			kName := fmt.Sprintf("%02d-UDP-mKCP-%s-%d", v.num, v.label, kp)
+			kcpSettings := map[string]any{
+				"mtu":              1350,
+				"tti":              20,
+				"uplinkCapacity":   12,
+				"downlinkCapacity": 100,
+				"congestion":       false,
+				"readBufferSize":   2,
+				"writeBufferSize":  2,
+			}
+			ss := map[string]any{
+				"network":     "kcp",
+				"security":    "none",
+				"kcpSettings": kcpSettings,
+			}
+			fmQuery := ""
+			if useFinalMask {
+				fmObj := map[string]any{
+					"udp": []map[string]any{
+						{"type": "mkcp-legacy", "settings": map[string]any{"header": v.fmHdr}},
+						{"type": "mkcp-legacy", "settings": map[string]any{"value": seed}},
+					},
+				}
+				ss["finalmask"] = fmObj
+				if fmRaw, merr := json.Marshal(fmObj); merr == nil {
+					fmQuery = "&fm=" + url.QueryEscape(string(fmRaw))
+				}
+			} else {
+				kcpSettings["header"] = map[string]any{"type": v.hdrType}
+				kcpSettings["seed"] = seed
+			}
 			cKCP := addCfg(DirectLabConfigItem{
 				ID:        v.id,
 				Name:      kName,
@@ -1736,8 +1809,8 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Security:  "none",
 				Port:      kp,
 				Recipe:    fmt.Sprintf("3X-UI: VLESS · mKCP (UDP) · Header %s (%s) · Seed %s · No TLS · Port %d", v.label, v.hdrType, seed, kp),
-				URI: fmt.Sprintf("vless://%s@%s:%d?type=kcp&security=none&headerType=%s&seed=%s#%s",
-					uKCP, addrHost, kp, url.QueryEscape(v.hdrType), url.QueryEscape(seed), url.QueryEscape(kName)),
+				URI: fmt.Sprintf("vless://%s@%s:%d?type=kcp&security=none&headerType=%s&seed=%s%s#%s",
+					uKCP, addrHost, kp, url.QueryEscape(v.hdrType), url.QueryEscape(seed), fmQuery, url.QueryEscape(kName)),
 			})
 			inbounds = append(inbounds, map[string]any{
 				"tag":      cKCP.item.ID,
@@ -1748,51 +1821,40 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 					"clients":    []map[string]any{{"id": uKCP, "email": cKCP.item.ID}},
 					"decryption": "none",
 				},
-				"streamSettings": map[string]any{
-					"network":  "kcp",
-					"security": "none",
-					"kcpSettings": map[string]any{
-						"mtu":              1350,
-						"tti":              20,
-						"uplinkCapacity":   12,
-						"downlinkCapacity": 100,
-						"congestion":       false,
-						"readBufferSize":   2,
-						"writeBufferSize":  2,
-						"header":           map[string]any{"type": v.hdrType},
-						"seed":             seed,
-					},
-				},
+				"streamSettings": ss,
 			})
 		}
 	}
 
 	// ---- Group F: XHTTP Asymmetric Dual-Path (downloadSettings · 3X-UI Compatible) ----
+	// Both upload and download MUST land on the same Xray XHTTP inbound so they
+	// share the in-memory session table (xhttp-tls-hub handles both Direct TLS
+	// and CF CDN via our SAN cert; Reality XHTTP handles Reality split-stream).
 	cfConnectPlain := req.CDNDomain
 	if req.CleanCFIP != "" {
 		cfConnectPlain = labCleanHostAddr(req.CleanCFIP)
 	}
 	directSelfSigned := certSource == "self-signed"
 	if xhttpNet == "xhttp" {
-		makeDirectDownSettings := func() map[string]any {
+		makeTLSDownSettings := func(addr, sni string, insecure bool) map[string]any {
 			tlsSet := map[string]any{
-				"serverName":  req.DirectDomain,
+				"serverName":  sni,
 				"fingerprint": "chrome",
 				"alpn":        []string{"h2", "http/1.1"},
 			}
-			if directSelfSigned {
+			if insecure {
 				tlsSet["allowInsecure"] = true
 			}
 			return map[string]any{
-				"address":     req.DirectDomain,
+				"address":     addr,
 				"port":        xhttpPort,
 				"network":     "xhttp",
 				"security":    "tls",
 				"tlsSettings": tlsSet,
 				"xhttpSettings": map[string]any{
 					"path": xhttpPath,
-					"host": req.DirectDomain,
-					"mode": "stream-down",
+					"host": sni,
+					"mode": "auto",
 				},
 			}
 		}
@@ -1810,13 +1872,13 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				},
 				"xhttpSettings": map[string]any{
 					"path": xhttpPath,
-					"mode": "stream-down",
+					"mode": "auto",
 				},
 			}
 		}
 
-		// 24. Upload via CF CDN XHTTP -> Download via Direct Real TLS XHTTP
-		if cdnXHSettings != nil && directXHSettings != nil {
+		// 24. Upload via CF CDN XHTTP -> Download via Direct Real TLS XHTTP (same xhttp-tls-hub!)
+		if cdnXHSettings != nil && directXHSettings != nil && req.CDNDomain != "" && req.DirectDomain != "" {
 			uDual := labNewUUID()
 			dName := fmt.Sprintf("24-DualPath-CF-Up-Direct-Down-%d", xhttpPort)
 			cDual := addCfg(DirectLabConfigItem{
@@ -1829,66 +1891,63 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Port:      xhttpPort,
 				SNI:       req.CDNDomain + " / " + req.DirectDomain,
 				Path:      xhttpPath,
-				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path · Upload CF CDN (%s:%d, stream-up) -> Download Direct TLS (%s:%d, stream-down) · Path %s", req.CDNDomain, xhttpPort, req.DirectDomain, xhttpPort, xhttpPath),
-				URI:       buildXHTTPDualPathURI(uDual, cfConnectPlain, xhttpPort, "tls", req.CDNDomain, xhttpPath, "", "", false, makeDirectDownSettings(), dName),
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path (shared SAN TLS inbound) · Upload CF CDN (%s:%d, stream-up) -> Download Direct TLS (%s:%d, auto) · Path %s", req.CDNDomain, xhttpPort, req.DirectDomain, xhttpPort, xhttpPath),
+				URI:       buildXHTTPDualPathURI(uDual, cfConnectPlain, xhttpPort, "tls", req.CDNDomain, xhttpPath, "", "", false, makeTLSDownSettings(req.DirectDomain, req.DirectDomain, directSelfSigned), dName),
 			})
-			appendInboundClient(cdnXHSettings, uDual, cDual.item.ID)
-			appendInboundClient(directXHSettings, uDual, cDual.item.ID)
-			if t := xhttpRoutes[req.CDNDomain]; t != nil {
-				t.hits = append(t.hits, cDual)
+			appendInboundClient(tlsXHTTPHubSettings, uDual, cDual.item.ID)
+			if tlsXHTTPHubTarget != nil {
+				tlsXHTTPHubTarget.hits = append(tlsXHTTPHubTarget.hits, cDual)
 			}
 		}
 
-		// 25. Upload via Reality XHTTP -> Download via Direct Real TLS XHTTP
-		if realityXHSettings != nil && directXHSettings != nil {
+		// 25. Upload via Direct Real TLS XHTTP -> Download via CF CDN XHTTP (same xhttp-tls-hub!)
+		if cdnXHSettings != nil && directXHSettings != nil && req.CDNDomain != "" && req.DirectDomain != "" {
 			uDual := labNewUUID()
-			dName := fmt.Sprintf("25-DualPath-Reality-Up-Direct-Down-%d", httpsPort)
+			dName := fmt.Sprintf("25-DualPath-Direct-Up-CF-Down-%d", xhttpPort)
 			cDual := addCfg(DirectLabConfigItem{
-				ID:        "c25-xhttp-dual-reality-direct",
+				ID:        "c25-xhttp-dual-direct-cf",
 				Name:      dName,
 				Category:  "xhttp-dual",
 				Protocol:  "vless",
 				Transport: "xhttp-dual",
-				Security:  "reality+tls",
-				Port:      httpsPort,
-				SNI:       snis[1] + " / " + req.DirectDomain,
-				Path:      xhttpPath,
-				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path · Upload Reality (%s:%d, stream-up) -> Download Direct TLS (%s:%d, stream-down) · Path %s", snis[1], httpsPort, req.DirectDomain, xhttpPort, xhttpPath),
-				URI:       buildXHTTPDualPathURI(uDual, labCleanHostAddr(req.ServerAddr), httpsPort, "reality", snis[1], xhttpPath, realityPubKey, realitySID, false, makeDirectDownSettings(), dName),
-			})
-			appendInboundClient(realityXHSettings, uDual, cDual.item.ID)
-			appendInboundClient(directXHSettings, uDual, cDual.item.ID)
-			if t := primaryRoutes[snis[1]]; t != nil {
-				t.hits = append(t.hits, cDual)
-			}
-		}
-
-		// 26. Upload via CF CDN XHTTP -> Download via Reality XHTTP
-		if cdnXHSettings != nil && realityXHSettings != nil {
-			uDual := labNewUUID()
-			dName := fmt.Sprintf("26-DualPath-CF-Up-Reality-Down-%d", xhttpPort)
-			cDual := addCfg(DirectLabConfigItem{
-				ID:        "c26-xhttp-dual-cf-reality",
-				Name:      dName,
-				Category:  "xhttp-dual",
-				Protocol:  "vless",
-				Transport: "xhttp-dual",
-				Security:  "tls+reality",
+				Security:  "tls",
 				Port:      xhttpPort,
-				SNI:       req.CDNDomain + " / " + snis[1],
+				SNI:       req.DirectDomain + " / " + req.CDNDomain,
 				Path:      xhttpPath,
-				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path · Upload CF CDN (%s:%d, stream-up) -> Download Reality (%s:%d, stream-down) · Path %s", req.CDNDomain, xhttpPort, snis[1], httpsPort, xhttpPath),
-				URI:       buildXHTTPDualPathURI(uDual, cfConnectPlain, xhttpPort, "tls", req.CDNDomain, xhttpPath, "", "", false, makeRealityDownSettings(), dName),
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path (shared SAN TLS inbound) · Upload Direct TLS (%s:%d, stream-up) -> Download CF CDN (%s:%d, auto) · Path %s", req.DirectDomain, xhttpPort, req.CDNDomain, xhttpPort, xhttpPath),
+				URI:       buildXHTTPDualPathURI(uDual, req.DirectDomain, xhttpPort, "tls", req.DirectDomain, xhttpPath, "", "", directSelfSigned, makeTLSDownSettings(cfConnectPlain, req.CDNDomain, false), dName),
 			})
-			appendInboundClient(cdnXHSettings, uDual, cDual.item.ID)
+			appendInboundClient(tlsXHTTPHubSettings, uDual, cDual.item.ID)
+			if tlsXHTTPHubTarget != nil {
+				tlsXHTTPHubTarget.hits = append(tlsXHTTPHubTarget.hits, cDual)
+			}
+		}
+
+		// 26. Split-Stream Reality XHTTP (separate upload stream-up & download auto TLS streams)
+		if realityXHSettings != nil {
+			uDual := labNewUUID()
+			dName := fmt.Sprintf("26-DualPath-Reality-Split-%d", httpsPort)
+			cDual := addCfg(DirectLabConfigItem{
+				ID:        "c26-xhttp-dual-reality-split",
+				Name:      dName,
+				Category:  "xhttp-dual",
+				Protocol:  "vless",
+				Transport: "xhttp-dual",
+				Security:  "reality",
+				Port:      httpsPort,
+				SNI:       snis[1],
+				Path:      xhttpPath,
+				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Split-Stream · Reality (%s:%d) · Upload stream-up + separate Download stream (downloadSettings) · Path %s", snis[1], httpsPort, xhttpPath),
+				URI:       buildXHTTPDualPathURI(uDual, labCleanHostAddr(req.ServerAddr), httpsPort, "reality", snis[1], xhttpPath, realityPubKey, realitySID, false, makeRealityDownSettings(), dName),
+			})
 			appendInboundClient(realityXHSettings, uDual, cDual.item.ID)
-			if t := xhttpRoutes[req.CDNDomain]; t != nil {
+			if t := primaryRoutes[snis[1]]; t != nil {
 				t.hits = append(t.hits, cDual)
 			}
 		}
 	}
 
-	// ---- Group G: Client-Side TLS Fragmentation (tlshello 10-20 / 10-20 · 3X-UI Compatible) ----
+	// ---- Group G: Client-Side TLS Fragmentation (tlshello 10-20 / 10-20 · Included in Main 1-Link Sub!) ----
 	var fragProfiles []map[string]any
 	if req.IncludeFragment {
 		addFrag := func(id, name, addr string, port int, transport, sni, path string, insecure bool, targetSettings map[string]any, routeTarget *labSNITarget) {
@@ -1898,7 +1957,29 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			uFrag := labNewUUID()
 			prof := buildLabFragmentProfileJSON(name, addr, port, uFrag, transport, sni, path, insecure)
 			fragProfiles = append(fragProfiles, prof)
-			profBytes, _ := json.Marshal(prof)
+
+			// Emit standard VLESS URI with &fragment=10-20,10-20,tlshello so ALL
+			// configs (including Fragment!) import together in ONE single sub link.
+			q := url.Values{}
+			q.Set("type", transport)
+			q.Set("security", "tls")
+			q.Set("sni", sni)
+			q.Set("host", sni)
+			q.Set("path", path)
+			q.Set("fp", "chrome")
+			if transport == "xhttp" {
+				q.Set("mode", "auto")
+			}
+			if insecure {
+				q.Set("allowInsecure", "1")
+			}
+			q.Set("fragment", "10-20,10-20,tlshello")
+			hostDisp := addr
+			if ip := net.ParseIP(hostDisp); ip != nil && ip.To4() == nil {
+				hostDisp = "[" + hostDisp + "]"
+			}
+			fragURI := fmt.Sprintf("vless://%s@%s:%d?%s#%s", uFrag, hostDisp, port, q.Encode(), url.QueryEscape(name))
+
 			cFrag := addCfg(DirectLabConfigItem{
 				ID:        id,
 				Name:      name,
@@ -1910,7 +1991,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				SNI:       sni,
 				Path:      path,
 				Recipe:    fmt.Sprintf("3X-UI: VLESS · %s · Real TLS · Port %d · SNI %s · Path %s + Client TLS Fragment (packets: tlshello, length: 10-20, interval: 10-20)", strings.ToUpper(transport), port, sni, path),
-				URI:       string(profBytes),
+				URI:       fragURI,
 			})
 			appendInboundClient(targetSettings, uFrag, cFrag.item.ID)
 			if routeTarget != nil {
@@ -2058,18 +2139,31 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		}
 	}
 
-	// Build main base64 subscription (pure share URIs — vless/vmess/trojan/ss/hy2/tuic/anytls)
-	// plus separate JSON-array subscription for client-side TLS Fragment profiles.
+	// Build ONE unified base64 subscription containing ALL configs (including
+	// TLS Fragment URIs, XHTTP Dual-Path, UDP mKCP, Hysteria2, TUIC, and AnyTLS).
+	// Keep /sub-frag as an optional raw JSON-array fallback for power users.
 	rawURIs := make([]string, 0, len(cfgs))
 	for _, c := range cfgs {
-		if c.item.Category == "tls-fragment" {
-			continue
-		}
 		if c.item.URI != "" {
 			rawURIs = append(rawURIs, c.item.URI)
 		}
 	}
 	subText := base64.StdEncoding.EncodeToString([]byte(strings.Join(rawURIs, "\n")))
+
+	// Collect unique SNI route groups so snapshot() avoids flagging untested
+	// sibling configs as "Handshake Only" when another config on the same SNI
+	// already passed live traffic.
+	var routeGroups [][]*labConfigRuntime
+	seenTarget := map[*labSNITarget]bool{}
+	for _, m := range []map[string]*labSNITarget{primaryRoutes, xhttpRoutes, grpcRoutes, altRoutes} {
+		for _, t := range m {
+			if t == nil || seenTarget[t] || len(t.hits) == 0 {
+				continue
+			}
+			seenTarget[t] = true
+			routeGroups = append(routeGroups, t.hits)
+		}
+	}
 
 	var fragSubJSON string
 	if len(fragProfiles) > 0 {
@@ -2132,6 +2226,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		notes:           notes,
 		configs:         cfgs,
 		byID:            byID,
+		routeGroups:     routeGroups,
 		subText:         subText,
 		fragSubJSON:     fragSubJSON,
 		rawURIs:         rawURIs,
@@ -2419,6 +2514,28 @@ func (inst *directLabInstance) snapshot() DirectLabStatus {
 		return DirectLabStatus{Active: false}
 	}
 	logStats := inst.parseAccessLogLocked()
+
+	// Determine which shared-SNI route groups already have a working sibling so
+	// untested configs sharing that same SNI don't falsely show "Handshake Only".
+	siblingWorked := map[*labConfigRuntime]bool{}
+	for _, grp := range inst.routeGroups {
+		if len(grp) <= 1 {
+			continue
+		}
+		anyHit := false
+		for _, member := range grp {
+			if ls, ok := logStats[member.item.ID]; ok && ls.hits > 0 {
+				anyHit = true
+				break
+			}
+		}
+		if anyHit {
+			for _, member := range grp {
+				siblingWorked[member] = true
+			}
+		}
+	}
+
 	items := make([]DirectLabConfigItem, 0, len(inst.configs))
 	for _, rt := range inst.configs {
 		it := rt.item
@@ -2431,7 +2548,7 @@ func (inst *directLabInstance) snapshot() DirectLabStatus {
 		switch {
 		case it.TrafficHits > 0:
 			it.Status = "working"
-		case it.Handshakes > 0:
+		case it.Handshakes > 0 && !siblingWorked[rt]:
 			it.Status = "handshake_only"
 		default:
 			it.Status = "untested"
@@ -2625,21 +2742,13 @@ func RenderGuestLabPage(w http.ResponseWriter, snap DirectLabStatus, subURL, cli
 		}
 		if fSub != "" {
 			escFSub := html.EscapeString(fSub)
-			fV2Deep := "v2rayng://install-config?url=" + url.QueryEscape(fSub)
-			fHidDeep := "hiddify://import/" + fSub
 			fragCard = fmt.Sprintf(`
-  <div class="card">
-    <h2>Bonus — TLS Fragmentation Subscription (%d profiles)</h2>
-    <p>Client-side <code>tlshello</code> SNI splitting (10-20B / 10-20ms). Import this extra JSON link in <strong>v2rayNG</strong>, <strong>v2rayN</strong>, or <strong>Hiddify</strong> if normal TLS fails on your ISP.</p>
-    <div class="qr"><img src="%s/qr-frag.svg" alt="TLS Fragment Subscription QR Code"></div>
+  <details class="card">
+    <summary><strong>Optional: Raw Xray JSON Fragment Subscription (%d profiles)</strong></summary>
+    <p>TLS Fragment configs are <strong>already included</strong> in the single link above (via <code>fragment=10-20,10-20,tlshello</code>). Only use this JSON-array link if your app requires raw Xray JSON profiles:</p>
     <textarea rows="2" readonly>%s</textarea>
-    <div class="btns">
-      <a class="btn primary" href="%s">Open Fragment in v2rayNG</a>
-      <a class="btn" href="%s">Open Fragment in Hiddify</a>
-    </div>
-  </div>`,
-				fragCount, html.EscapeString(basePrefix), escFSub,
-				html.EscapeString(fV2Deep), html.EscapeString(fHidDeep))
+  </details>`,
+				fragCount, escFSub)
 		}
 	}
 

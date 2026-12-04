@@ -28,25 +28,26 @@ import (
 // DirectLabSession is persisted in state.json so temporary DNS records and
 // remote labs are still cleaned up reliably even across a panel restart.
 type DirectLabSession struct {
-	ID           string           `json:"id"`
-	GuestToken   string           `json:"guest_token"`
-	ServerID     string           `json:"server_id"`
-	ServerName   string           `json:"server_name"`
-	ServerAddr   string           `json:"server_addr"`
-	DirectDomain string           `json:"direct_domain,omitempty"`
-	CDNDomain    string           `json:"cdn_domain,omitempty"`
-	CleanCFIP    string           `json:"clean_cf_ip,omitempty"`
-	CertSource   string           `json:"cert_source,omitempty"`
-	HTTPSPort    int              `json:"https_port,omitempty"`
-	GuestURL     string           `json:"guest_url,omitempty"`
-	SubURL       string           `json:"sub_url,omitempty"`
-	FragSubURL   string           `json:"frag_sub_url,omitempty"`
-	PanelGuest   string           `json:"panel_guest_url,omitempty"`
-	PanelSub     string           `json:"panel_sub_url,omitempty"`
-	PanelFragSub string           `json:"panel_frag_sub_url,omitempty"`
-	StartedAt    time.Time        `json:"started_at"`
-	ExpiresAt    time.Time        `json:"expires_at"`
-	CFRecords    []cfLabRecordRef `json:"cf_records,omitempty"`
+	ID             string           `json:"id"`
+	GuestToken     string           `json:"guest_token"`
+	ServerID       string           `json:"server_id"`
+	ServerName     string           `json:"server_name"`
+	ServerAddr     string           `json:"server_addr"`
+	DirectDomain   string           `json:"direct_domain,omitempty"`
+	CDNDomain      string           `json:"cdn_domain,omitempty"`
+	CleanCFIP      string           `json:"clean_cf_ip,omitempty"`
+	CertSource     string           `json:"cert_source,omitempty"`
+	HTTPSPort      int              `json:"https_port,omitempty"`
+	GuestURL       string           `json:"guest_url,omitempty"`
+	SubURL         string           `json:"sub_url,omitempty"`
+	FragSubURL     string           `json:"frag_sub_url,omitempty"`
+	PanelGuest     string           `json:"panel_guest_url,omitempty"`
+	PanelSub       string           `json:"panel_sub_url,omitempty"`
+	PanelFragSub   string           `json:"panel_frag_sub_url,omitempty"`
+	StartedAt      time.Time        `json:"started_at"`
+	ExpiresAt      time.Time        `json:"expires_at"`
+	CFRecords      []cfLabRecordRef `json:"cf_records,omitempty"`
+	CleanupPending bool             `json:"cleanup_pending,omitempty"`
 }
 
 type startDirectLabRequest struct {
@@ -166,6 +167,9 @@ func (p *Panel) handleListDirectLabs(w http.ResponseWriter, r *http.Request, _ a
 	}
 	out := make([]labView, 0, len(sessions))
 	for _, s := range sessions {
+		if s.CleanupPending {
+			continue
+		}
 		lv := labView{Session: s}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		stCode, body, err := p.callServer(ctx, s.ServerID, http.MethodGet, "/api/directlab/status", nil, overviewLimit)
@@ -567,7 +571,11 @@ func (p *Panel) stopAndCleanDirectLab(ctx context.Context, sessionID string) (in
 	scancel()
 
 	// 2. Delete every temporary Cloudflare DNS record created by this lab session.
+	// Any record whose deletion fails due to a transient Cloudflare API/network
+	// error is kept in a hidden CleanupPending tombstone so the 30s background
+	// reaper retries until 0 temporary records remain.
 	deletedDNS := 0
+	var failedCF []cfLabRecordRef
 	for _, rec := range target.CFRecords {
 		if !rec.CreatedByLab {
 			continue
@@ -579,15 +587,24 @@ func (p *Panel) stopAndCleanDirectLab(ctx context.Context, sessionID string) (in
 		dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
 		if derr := deleteLabCFRecord(dctx, tok, rec.ZoneID, rec.RecordID); derr == nil {
 			deletedDNS++
+		} else {
+			failedCF = append(failedCF, rec)
 		}
 		dcancel()
 	}
 
-	// 3. Remove session from persistent state.json.
+	// 3. Remove session from persistent state.json (or retain only failed CF
+	// records in a hidden CleanupPending tombstone for automatic retry).
 	if err := p.store.update(func(st *State) error {
 		out := st.DirectLabs[:0]
 		for _, s := range st.DirectLabs {
 			if s.ID == sessionID {
+				if len(failedCF) > 0 {
+					s.CleanupPending = true
+					s.CFRecords = failedCF
+					s.ExpiresAt = time.Now().UTC().Add(-time.Minute)
+					out = append(out, s)
+				}
 				continue
 			}
 			out = append(out, s)
@@ -598,8 +615,13 @@ func (p *Panel) stopAndCleanDirectLab(ctx context.Context, sessionID string) (in
 		return deletedDNS, err
 	}
 
-	logf("stopped direct config lab %s on %q (wiped remote certs, deleted %d temp CF DNS record(s))",
-		target.ID, target.ServerName, deletedDNS)
+	if len(failedCF) > 0 {
+		logf("stopped direct config lab %s on %q (wiped remote certs, deleted %d temp CF DNS record(s); retrying %d failed CF record(s) in background)",
+			target.ID, target.ServerName, deletedDNS, len(failedCF))
+	} else {
+		logf("stopped direct config lab %s on %q (wiped remote certs, deleted %d temp CF DNS record(s))",
+			target.ID, target.ServerName, deletedDNS)
+	}
 	return deletedDNS, nil
 }
 
@@ -622,7 +644,7 @@ func (p *Panel) runDirectLabReaper(ctx context.Context) {
 func (p *Panel) reapExpiredDirectLabs() {
 	now := time.Now().UTC()
 	for _, s := range p.store.get().DirectLabs {
-		if !s.ExpiresAt.IsZero() && now.After(s.ExpiresAt) {
+		if s.CleanupPending || (!s.ExpiresAt.IsZero() && now.After(s.ExpiresAt)) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			_, _ = p.stopAndCleanDirectLab(ctx, s.ID)
 			cancel()
@@ -642,6 +664,9 @@ func (p *Panel) findDirectLabByToken(tok string) (DirectLabSession, bool) {
 	var matched DirectLabSession
 	found := false
 	for _, s := range p.store.get().DirectLabs {
+		if s.CleanupPending {
+			continue
+		}
 		if subtle.ConstantTimeCompare([]byte(s.GuestToken), []byte(tok)) == 1 {
 			if s.ExpiresAt.IsZero() || now.Before(s.ExpiresAt) {
 				matched = s

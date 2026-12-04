@@ -26,11 +26,12 @@ import (
 )
 
 type mockCFState struct {
-	mu      sync.Mutex
-	nextID  int
-	records map[string]cfRecordView
-	created []cfRecordView
-	deleted []string
+	mu         sync.Mutex
+	nextID     int
+	failDelete bool
+	records    map[string]cfRecordView
+	created    []cfRecordView
+	deleted    []string
 }
 
 func startMockCFServer(t *testing.T, zoneID, zoneName string) (*httptest.Server, *mockCFState) {
@@ -86,9 +87,17 @@ func startMockCFServer(t *testing.T, zoneID, zoneName string) (*httptest.Server,
 		case r.Method == http.MethodDelete && strings.HasPrefix(p, "/zones/"+zoneID+"/dns_records/"):
 			recID := strings.TrimPrefix(p, "/zones/"+zoneID+"/dns_records/")
 			st.mu.Lock()
-			delete(st.records, recID)
-			st.deleted = append(st.deleted, recID)
+			fail := st.failDelete
+			if !fail {
+				delete(st.records, recID)
+				st.deleted = append(st.deleted, recID)
+			}
 			st.mu.Unlock()
+			if fail {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "errors": []map[string]any{{"message": "temporary cf outage"}}})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": map[string]string{"id": recID}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -443,6 +452,7 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 	for _, want := range []string{
 		"type=kcp&security=none&headerType=wireguard", "mode=packet-up",
 		"sni=www.speedtest.net", "downloadSettings",
+		"fragment=10-20%2C10-20%2Ctlshello",
 		"hy2://", "obfs=salamander", "tuic://", "anytls://",
 	} {
 		if !strings.Contains(string(subPlain), want) {
@@ -579,5 +589,53 @@ func TestDirectLabReaperDeletesExpiredDNSAndRefusesExistingOverwrite(t *testing.
 	}
 	if !prodStillThere {
 		t.Fatalf("pre-existing prod_1 CF record (CreatedByLab=false) must NEVER be deleted!")
+	}
+
+	// Verify transient Cloudflare outage during Stop keeps a hidden CleanupPending
+	// tombstone and deletes the record cleanly on the next reaper retry.
+	cfState.mu.Lock()
+	cfState.records["temp_retry"] = cfRecordView{
+		ID: "temp_retry", ZoneID: zoneID, Type: "A", Name: "retry-lab.example.com", Content: "5.6.7.8", Proxied: false,
+	}
+	cfState.failDelete = true
+	cfState.mu.Unlock()
+
+	_ = p.store.update(func(st *State) error {
+		st.DirectLabs = append(st.DirectLabs, DirectLabSession{
+			ID:         "lab_retry",
+			GuestToken: "retry_tok",
+			ServerID:   "this",
+			ServerName: "Local",
+			StartedAt:  time.Now().Add(-time.Hour),
+			ExpiresAt:  time.Now().Add(-time.Minute),
+			CFRecords: []cfLabRecordRef{
+				{AccountID: "cf1", ZoneID: zoneID, RecordID: "temp_retry", Name: "retry-lab.example.com", CreatedByLab: true},
+			},
+		})
+		return nil
+	})
+
+	p.reapExpiredDirectLabs()
+	labsAfterFail := p.store.get().DirectLabs
+	if len(labsAfterFail) != 1 || !labsAfterFail[0].CleanupPending {
+		t.Fatalf("expected failed CF delete retained as hidden CleanupPending tombstone, got %+v", labsAfterFail)
+	}
+	if _, visible := p.findDirectLabByToken("retry_tok"); visible {
+		t.Fatalf("CleanupPending session must not be reachable via guest token")
+	}
+
+	cfState.mu.Lock()
+	cfState.failDelete = false
+	cfState.mu.Unlock()
+
+	p.reapExpiredDirectLabs()
+	if len(p.store.get().DirectLabs) != 0 {
+		t.Fatalf("expected CleanupPending tombstone removed once CF delete succeeded")
+	}
+	cfState.mu.Lock()
+	_, retryStillThere := cfState.records["temp_retry"]
+	cfState.mu.Unlock()
+	if retryStillThere {
+		t.Fatalf("expected temp_retry CF record deleted on reaper retry")
 	}
 }

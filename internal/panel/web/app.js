@@ -8588,11 +8588,11 @@
       const guestInput = h('input', { type: 'text', readonly: true, value: guestURL, 'aria-label': 'Guest test page URL' });
       const subInput = h('input', { type: 'text', readonly: true, value: subURL, 'aria-label': 'Subscription URL' });
       const fragSubRow = fragSubURL
-        ? h('div', null,
-            h('strong', null, 'TLS Fragmentation JSON Subscription (v2rayNG · v2rayN · Hiddify)'),
+        ? h('details', { class: 'small muted' },
+            h('summary', null, 'Optional: Raw Xray JSON Fragment Subscription (already included in the main link above)'),
             h('div', { class: 'dlab-link-row' },
-              h('input', { type: 'text', readonly: true, value: fragSubURL, 'aria-label': 'TLS Fragment subscription URL' }),
-              h('button', { type: 'button', onclick: (ev) => copyTextWithButton(fragSubURL, ev.currentTarget, 'Copy Fragment Sub') }, 'Copy Fragment Sub')))
+              h('input', { type: 'text', readonly: true, value: fragSubURL, 'aria-label': 'TLS Fragment JSON subscription URL' }),
+              h('button', { type: 'button', onclick: (ev) => copyTextWithButton(fragSubURL, ev.currentTarget, 'Copy JSON Sub') }, 'Copy JSON Sub')))
         : null;
 
       const shareBox = h('div', { class: 'dlab-share-grid' },
@@ -8604,7 +8604,7 @@
               h('button', { type: 'button', class: 'primary', onclick: (ev) => copyTextWithButton(guestURL, ev.currentTarget, 'Copy Guest Link') }, 'Copy Guest Link'),
               guestURL ? h('a', { class: 'dlab-open-btn', href: guestURL, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : null)),
           h('div', null,
-            h('strong', null, 'Direct V2Ray / Xray / Hysteria2 / TUIC Subscription URL (Hiddify · v2rayNG · Streisand · V2Box · v2rayN)'),
+            h('strong', null, 'All-in-One Subscription URL — includes Fragment, Dual-Path, mKCP, Hysteria2, TUIC & AnyTLS (use Hiddify/Streisand/V2Box/v2rayN for TUIC/AnyTLS)'),
             h('div', { class: 'dlab-link-row' },
               subInput,
               h('button', { type: 'button', onclick: (ev) => copyTextWithButton(subURL, ev.currentTarget, 'Copy Sub Link') }, 'Copy Sub Link'))),
@@ -8636,7 +8636,7 @@
           ? h('span', { class: 'meta-chip mono', title: 'Client IPs that passed traffic' }, c.unique_ips.slice(0, 3).join(', '))
           : null;
         const isUDPPort = c.category === 'udp-mkcp' || c.protocol === 'hysteria2' || c.protocol === 'tuic';
-        const copyCfgLabel = c.category === 'tls-fragment' ? 'Copy Fragment JSON' : 'Copy URI';
+        const copyCfgLabel = 'Copy URI';
         const copyRecLabel = c.category === 'nextgen' ? 'Copy Standalone Info' : 'Copy 3X-UI Recipe';
         return h('div', { class: 'dlab-cfg-row' + cls },
           h('div', { class: 'dlab-cfg-main' },

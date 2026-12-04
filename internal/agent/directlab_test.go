@@ -154,8 +154,9 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 		`"acceptProxyProtocol": true`, `"xver": 1`,
 		`"www.speedtest.net"`, `"dl.google.com"`,
 		`"network": "kcp"`, `"wireguard"`, `"dtls"`, `"wechat-video"`, `"srtp"`,
+		`"tag": "xhttp-tls-hub"`,
 		`"c02b-reality-xhttp-pktup"`, `"c09b-direct-tls-xhttp-pktup"`, `"c15b-cf-cdn-xhttp-pktup"`,
-		`"c24-xhttp-dual-cf-direct"`, `"c25-xhttp-dual-reality-direct"`, `"c26-xhttp-dual-cf-reality"`,
+		`"c24-xhttp-dual-cf-direct"`, `"c25-xhttp-dual-direct-cf"`, `"c26-xhttp-dual-reality-split"`,
 		`"c27-frag-direct-ws"`, `"c28-frag-direct-xhttp"`, `"c29-frag-cf-ws"`, `"c30-frag-cf-xhttp"`,
 	} {
 		if !strings.Contains(cfgText, want) {
@@ -220,14 +221,21 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	for _, want := range []string{
 		"@188.114.97.3:", "mode=packet-up", "type=kcp&security=none&headerType=wireguard",
 		"sni=www.speedtest.net", "mode=stream-up", "downloadSettings",
+		"fragment=10-20%2C10-20%2Ctlshello",
 		"hy2://", "obfs=salamander", "mport=31000-31099", "tuic://", "anytls://",
 	} {
 		if !strings.Contains(string(decodedSub), want) {
 			t.Fatalf("expected %q in decoded subscription URIs", want)
 		}
 	}
+	if strings.Contains(string(decodedSub), "stream-down") {
+		t.Fatalf("downloadSettings must use mode=auto, not invalid mode=stream-down")
+	}
 	if strings.Contains(string(decodedSub), "dialerProxy") {
 		t.Fatalf("main base64 URI subscription must not mix raw Fragment JSON lines")
+	}
+	if lines := strings.Split(strings.TrimSpace(string(decodedSub)), "\n"); len(lines) != len(st.Configs) {
+		t.Fatalf("expected all %d configs inside single main subscription link, got %d lines", len(st.Configs), len(lines))
 	}
 	fragJSON, ok := GetDirectLabFragSub("tok_guest_123456", "5.120.44.10")
 	if !ok || fragJSON == "" {
@@ -247,13 +255,27 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 		t.Fatalf("TagDirectLabVisitor failed")
 	}
 
+	// Simulate shared-SNI handshakes on the Direct TLS hub: since c06-direct-tls-ws
+	// passed traffic, untested sibling c27-frag-direct-ws must stay "untested",
+	// NOT falsely report "handshake_only".
+	directLabMu.Lock()
+	if rt := activeLab.byID["c27-frag-direct-ws"]; rt != nil {
+		rt.handshakes.Add(50)
+	}
+	directLabMu.Unlock()
+
 	// Verify live status reflects Xray + sing-box working hits, translated XHTTP real IP, and visitor label.
 	live := GetDirectLabStatus()
 	working := map[string]DirectLabConfigItem{}
+	byStatusID := map[string]DirectLabConfigItem{}
 	for _, c := range live.Configs {
+		byStatusID[c.ID] = c
 		if c.Status == "working" {
 			working[c.ID] = c
 		}
+	}
+	if fragItem := byStatusID["c27-frag-direct-ws"]; fragItem.Status != "untested" {
+		t.Fatalf("expected untested sibling c27-frag-direct-ws to remain 'untested' when c06 worked on same SNI, got %q", fragItem.Status)
 	}
 	if _, ok := working["c01-reality-tcp"]; !ok {
 		t.Fatalf("expected c01-reality-tcp working, got %+v", working)
@@ -288,7 +310,7 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	}
 	recGuest := httptest.NewRecorder()
 	gh.ServeHTTP(recGuest, httptest.NewRequest(http.MethodGet, "https://dl-test.example.com/lab/tok_guest_123456", nil))
-	if recGuest.Code != http.StatusOK || !strings.Contains(recGuest.Body.String(), "Direct Network Compatibility Test") || !strings.Contains(recGuest.Body.String(), "TLS Fragmentation Subscription") {
+	if recGuest.Code != http.StatusOK || !strings.Contains(recGuest.Body.String(), "Direct Network Compatibility Test") || !strings.Contains(recGuest.Body.String(), "Raw Xray JSON Fragment Subscription") {
 		t.Fatalf("guest page missing expected content: %d", recGuest.Code)
 	}
 	recFrag := httptest.NewRecorder()
@@ -311,6 +333,26 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	}
 	if GetDirectLabStatus().Active {
 		t.Fatalf("expected lab inactive after StopDirectLab")
+	}
+}
+
+func TestXrayMKCPLegacyVersionGate(t *testing.T) {
+	cases := []struct {
+		ver  string
+		want bool
+	}{
+		{"", false},
+		{"1.8.24", false},
+		{"25.1.1", false},
+		{"26.6.0", false},
+		{"26.6.1", true},
+		{"26.10.21", true},
+		{"27.0.0", true},
+	}
+	for _, tc := range cases {
+		if got := xrayUsesMKCPLegacyFinalMask(tc.ver); got != tc.want {
+			t.Fatalf("xrayUsesMKCPLegacyFinalMask(%q) = %v, want %v", tc.ver, got, tc.want)
+		}
 	}
 }
 
