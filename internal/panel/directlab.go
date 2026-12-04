@@ -156,6 +156,23 @@ func (p *Panel) panelBaseOrigin() string {
 	return ""
 }
 
+// activeDirectLabCount returns the number of active (non-tombstoned,
+// non-expired) Direct Config Lab sessions tracked by the panel.
+func (p *Panel) activeDirectLabCount() int {
+	now := time.Now().UTC()
+	n := 0
+	for _, s := range p.store.get().DirectLabs {
+		if s.CleanupPending {
+			continue
+		}
+		if !s.ExpiresAt.IsZero() && !now.Before(s.ExpiresAt) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
 // handleListDirectLabs returns all active Direct Config Lab sessions enriched
 // with live status & access-log traffic counts from each target server.
 func (p *Panel) handleListDirectLabs(w http.ResponseWriter, r *http.Request, _ authed) {

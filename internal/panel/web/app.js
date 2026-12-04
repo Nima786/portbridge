@@ -318,6 +318,17 @@
 
   let loadedVersion = '';
 
+  function setDirectLabCount(n) {
+    const count = Math.max(0, Number(n) || 0);
+    const cnt = $('count-directlab');
+    if (cnt) {
+      cnt.textContent = String(count);
+      cnt.hidden = count === 0;
+    }
+    const tab = $('tab-directlab');
+    if (tab) tab.classList.toggle('has-live', count > 0);
+  }
+
   function enter(me) {
     if ((loadedVersion && me.version && loadedVersion !== me.version) || !$('tn-probe-live') || !$('activity-dock')) {
       window.location.reload();
@@ -327,6 +338,7 @@
     csrf = me.csrf;
     currentUser = me.user;
     $('version').textContent = me.version || '';
+    if (typeof me.directlab_count === 'number') setDirectLabCount(me.directlab_count);
     $('login').hidden = true;
     $('shell').hidden = false;
     lastServers = lastTunnels = '';
@@ -602,6 +614,9 @@
       btn.textContent = 'Checking…';
       try {
         const data = await api('POST', '/api/servers/refresh');
+        if (data && typeof data.directlab_count === 'number') {
+          setDirectLabCount(data.directlab_count);
+        }
         if (data && Array.isArray(data.servers)) {
           serversCache = data.servers;
           updateSummaryStrip();
@@ -684,6 +699,9 @@
 
   async function loadServers(bg) {
     const [data] = await Promise.all([api('GET', '/api/servers'), loadUpdates()]);
+    if (data && typeof data.directlab_count === 'number') {
+      setDirectLabCount(data.directlab_count);
+    }
     serversCache = data.servers || [];
     if (dragged || (bg && Date.now() < pointerPressedUntil)) return;
     const text = JSON.stringify(serversCache) + JSON.stringify(updatesCache && updatesCache.servers);
@@ -8517,11 +8535,7 @@
 
   function renderDirectLabs(labs) {
     dlabSessionsCache = labs || [];
-    const cnt = $('count-directlab');
-    if (cnt) {
-      cnt.textContent = String(dlabSessionsCache.length);
-      cnt.hidden = dlabSessionsCache.length === 0;
-    }
+    setDirectLabCount(dlabSessionsCache.length);
     const list = $('dlab-list');
     const empty = $('dlab-empty');
     if (!list || !empty) return;

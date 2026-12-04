@@ -392,7 +392,12 @@ func (p *Panel) handleLogin(w http.ResponseWriter, r *http.Request) {
 	id, s := p.sessions.create(p.store.get().Admin.User)
 	setSessionCookie(w, id)
 	logf("logged in from %s", ip)
-	writeJSON(w, http.StatusOK, map[string]string{"user": s.user, "csrf": s.csrf, "version": engine.Version})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":            s.user,
+		"csrf":            s.csrf,
+		"version":         engine.Version,
+		"directlab_count": p.activeDirectLabCount(),
+	})
 }
 
 func (p *Panel) handleLogout(w http.ResponseWriter, _ *http.Request, a authed) {
@@ -402,7 +407,12 @@ func (p *Panel) handleLogout(w http.ResponseWriter, _ *http.Request, a authed) {
 }
 
 func (p *Panel) handleMe(w http.ResponseWriter, _ *http.Request, a authed) {
-	writeJSON(w, http.StatusOK, map[string]string{"user": a.s.user, "csrf": a.s.csrf, "version": engine.Version})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":            a.s.user,
+		"csrf":            a.s.csrf,
+		"version":         engine.Version,
+		"directlab_count": p.activeDirectLabCount(),
+	})
 }
 
 func (p *Panel) handleAccount(w http.ResponseWriter, r *http.Request, a authed) {
@@ -465,7 +475,10 @@ func (p *Panel) handleAccount(w http.ResponseWriter, r *http.Request, a authed) 
 }
 
 func (p *Panel) handleServers(w http.ResponseWriter, _ *http.Request, _ authed) {
-	writeJSON(w, http.StatusOK, map[string]any{"servers": p.fleet.views()})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"servers":         p.fleet.views(),
+		"directlab_count": p.activeDirectLabCount(),
+	})
 }
 
 func (p *Panel) handleAddServer(w http.ResponseWriter, r *http.Request, _ authed) {

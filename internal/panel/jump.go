@@ -751,7 +751,10 @@ func (p *Panel) handleRefreshAllServers(w http.ResponseWriter, _ *http.Request, 
 		}
 	}
 	p.fleet.refreshAll()
-	writeJSON(w, http.StatusOK, map[string]any{"servers": p.fleet.views()})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"servers":         p.fleet.views(),
+		"directlab_count": p.activeDirectLabCount(),
+	})
 }
 
 func (p *Panel) handleReconnectServer(w http.ResponseWriter, r *http.Request, _ authed) {

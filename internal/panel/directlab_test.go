@@ -404,7 +404,16 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 		t.Fatalf("expected all _acme-challenge TXT records auto-deleted after issuance, %d left", remainingTXT)
 	}
 
-	// 2. Verify GET /api/directlab returns active session & live status.
+	// 2. Verify GET /api/directlab returns active session & live status, and
+	// GET /api/me + GET /api/servers expose directlab_count=1 immediately.
+	code, meResp, _ := b.do(http.MethodGet, "/api/me", nil, nil)
+	if code != http.StatusOK || meResp["directlab_count"] != float64(1) {
+		t.Fatalf("GET /api/me directlab_count = %v (code %d), want 1", meResp["directlab_count"], code)
+	}
+	code, srvsResp, _ := b.do(http.MethodGet, "/api/servers", nil, nil)
+	if code != http.StatusOK || srvsResp["directlab_count"] != float64(1) {
+		t.Fatalf("GET /api/servers directlab_count = %v (code %d), want 1", srvsResp["directlab_count"], code)
+	}
 	code, listResp, _ := b.do(http.MethodGet, "/api/directlab", nil, nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/directlab failed: %d", code)
@@ -522,6 +531,10 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 	}
 	if len(p.store.get().DirectLabs) != 0 {
 		t.Fatalf("expected 0 persisted DirectLabs after stop")
+	}
+	code, meAfter, _ := b.do(http.MethodGet, "/api/me", nil, nil)
+	if code != http.StatusOK || meAfter["directlab_count"] != float64(0) {
+		t.Fatalf("GET /api/me after stop directlab_count = %v (code %d), want 0", meAfter["directlab_count"], code)
 	}
 	if agent.GetDirectLabStatus().Active {
 		t.Fatalf("expected remote agent DirectLab inactive after stop")
