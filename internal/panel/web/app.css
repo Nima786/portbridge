@@ -4153,6 +4153,187 @@ button.act-ctrl-btn {
   .isp-dl-grid { grid-template-columns: 1fr; }
 }
 
+/* Direct Config Lab */
+.dlab-list {
+  display: grid;
+  gap: 1rem;
+}
+.dlab-card {
+  display: grid;
+  gap: .9rem;
+}
+.dlab-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .8rem;
+  flex-wrap: wrap;
+}
+.dlab-head h3 {
+  margin: 0;
+  font-size: 1.08rem;
+}
+.dlab-share-grid {
+  display: grid;
+  grid-template-columns: 1fr 188px;
+  gap: 1rem;
+  align-items: center;
+  padding: .9rem;
+  border-radius: var(--radius-sm);
+  background: var(--well);
+  border: 1px solid var(--line);
+}
+.dlab-share-links {
+  display: grid;
+  gap: .65rem;
+  min-width: 0;
+}
+.dlab-link-row {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  flex-wrap: wrap;
+}
+.dlab-link-row input {
+  flex: 1 1 14rem;
+  min-width: 0;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: .8rem;
+  padding: .42rem .62rem;
+}
+.dlab-link-row a.dlab-open-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.15rem;
+  padding: .34rem .82rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  font-size: .84rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+.dlab-link-row a.dlab-open-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.dlab-qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: .3rem;
+  padding: .55rem;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.dlab-qr-box img {
+  width: 156px;
+  height: 156px;
+  display: block;
+}
+.dlab-qr-cap {
+  font-size: .72rem;
+  color: #475569;
+  font-weight: 600;
+}
+.dlab-visitors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem;
+  align-items: center;
+}
+.dlab-score-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem;
+  align-items: center;
+}
+.dlab-cfg-list {
+  display: grid;
+  gap: .48rem;
+}
+.dlab-cfg-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .7rem;
+  flex-wrap: wrap;
+  padding: .62rem .78rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.dlab-cfg-row.is-working {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+}
+.dlab-cfg-row.is-handshake {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+.dlab-cfg-main {
+  flex: 1 1 20rem;
+  min-width: 0;
+  display: grid;
+  gap: .22rem;
+}
+.dlab-cfg-top {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  flex-wrap: wrap;
+}
+.dlab-cfg-recipe {
+  font-size: .8rem;
+  color: var(--muted);
+  word-break: break-word;
+}
+.dlab-cfg-actions {
+  display: inline-flex;
+  gap: .4rem;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.dlab-cfg-actions button {
+  min-height: 1.85rem;
+  padding: .22rem .64rem;
+  font-size: .79rem;
+}
+.dlab-probe-box {
+  margin: .65rem 0;
+  padding: .55rem .78rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--well);
+}
+.dlab-probe-box.is-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.dlab-probe-box.is-bad {
+  border-color: var(--bad-border);
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+.dlab-checks {
+  display: grid;
+  gap: .48rem;
+  margin-top: .35rem;
+}
+.dlab-preview {
+  display: block;
+  margin-top: .22rem;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+}
+@media (max-width: 720px) {
+  .dlab-share-grid { grid-template-columns: 1fr; }
+  .dlab-qr-box { justify-self: center; }
+}
+
 @media (max-width: 600px) {
   .activity-dock {
     right: .65rem;

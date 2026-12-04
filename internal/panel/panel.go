@@ -412,6 +412,7 @@ func Run(dir string) error {
 	go p.updates.run(ctx)
 	go p.healer.run(ctx)
 	go p.traffic.run(ctx)
+	go p.runDirectLabReaper(ctx)
 	// An update that restarted the panel carries on from where it was.
 	p.updates.resume()
 	p.startCertManager(ctx)

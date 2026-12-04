@@ -81,7 +81,7 @@ func normalizeBasePath(raw string) (string, error) {
 		}
 		if i == 0 {
 			switch strings.ToLower(part) {
-			case "api", "hub", "app.js", "app.css", "icon.svg", "index.html", ".well-known", "off", "none", "random", "auto":
+			case "api", "hub", "lab", "app.js", "app.css", "icon.svg", "index.html", ".well-known", "off", "none", "random", "auto":
 				return "", fmt.Errorf("%q is reserved and cannot be used as the secret path", part)
 			}
 		}
@@ -268,6 +268,7 @@ type State struct {
 	AutoHeal   map[string]AutoHealConfig `json:"auto_heal,omitempty"`
 	Traffic    map[string]TunnelTraffic  `json:"traffic,omitempty"`
 	Notify     NotifyConfig              `json:"notify,omitempty"`
+	DirectLabs []DirectLabSession        `json:"direct_labs,omitempty"`
 }
 
 // store guards the state and saves every change at once.
@@ -321,6 +322,12 @@ func (s *store) get() State {
 			st.Traffic[k] = v
 		}
 	}
+	if len(s.st.DirectLabs) > 0 {
+		st.DirectLabs = append([]DirectLabSession(nil), s.st.DirectLabs...)
+		for i := range st.DirectLabs {
+			st.DirectLabs[i].CFRecords = append([]cfLabRecordRef(nil), s.st.DirectLabs[i].CFRecords...)
+		}
+	}
 	return st
 }
 
@@ -342,6 +349,12 @@ func (s *store) update(change func(*State) error) error {
 		next.Traffic = make(map[string]TunnelTraffic, len(s.st.Traffic))
 		for k, v := range s.st.Traffic {
 			next.Traffic[k] = v
+		}
+	}
+	if len(s.st.DirectLabs) > 0 {
+		next.DirectLabs = append([]DirectLabSession(nil), s.st.DirectLabs...)
+		for i := range next.DirectLabs {
+			next.DirectLabs[i].CFRecords = append([]cfLabRecordRef(nil), s.st.DirectLabs[i].CFRecords...)
 		}
 	}
 	if err := change(&next); err != nil {

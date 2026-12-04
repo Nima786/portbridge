@@ -1412,6 +1412,115 @@ func newAgentHandler(token, confDir string, allowUpdates func() bool) *http.Serv
 		writeJSONReply(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
+	// GET /api/directlab/probe: check xray binary, version, and free CF-compatible ports.
+	mux.HandleFunc("/api/directlab/probe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAgentAuth(r, token) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		writeJSONReply(w, http.StatusOK, probeDirectLab(confDir))
+	})
+
+	// POST /api/directlab/start: start an isolated temporary Direct Config Lab.
+	mux.HandleFunc("/api/directlab/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAgentAuth(r, token) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		var req DirectLabStartRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+			writeJSONReply(w, http.StatusBadRequest, DirectLabStatus{Error: "invalid direct lab start request"})
+			return
+		}
+		st, err := StartDirectLab(req, confDir)
+		if err != nil {
+			writeJSONReply(w, http.StatusUnprocessableEntity, DirectLabStatus{Error: err.Error()})
+			return
+		}
+		writeJSONReply(w, http.StatusOK, st)
+	})
+
+	// GET /api/directlab/status: live status & access-log hit counters for active lab.
+	mux.HandleFunc("/api/directlab/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAgentAuth(r, token) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		writeJSONReply(w, http.StatusOK, GetDirectLabStatus())
+	})
+
+	// POST /api/directlab/stop: stop active lab and wipe all ephemeral certs & files.
+	mux.HandleFunc("/api/directlab/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAgentAuth(r, token) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		stopped := StopDirectLab()
+		writeJSONReply(w, http.StatusOK, map[string]any{"ok": true, "stopped": stopped})
+	})
+
+	// GET /api/directlab/sub: fetch base64 subscription payload for panel fallback guest portal.
+	mux.HandleFunc("/api/directlab/sub", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAgentAuth(r, token) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		gt := strings.TrimSpace(r.URL.Query().Get("token"))
+		cip := strings.TrimSpace(r.URL.Query().Get("client_ip"))
+		sub, ok := GetDirectLabSub(gt, cip)
+		if !ok {
+			writeJSONReply(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no matching direct lab session"})
+			return
+		}
+		writeJSONReply(w, http.StatusOK, map[string]any{"ok": true, "sub": sub})
+	})
+
+	// POST /api/directlab/tag: attach a guest visitor label (e.g. "Shiraz - MTN").
+	mux.HandleFunc("/api/directlab/tag", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAgentAuth(r, token) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			Token    string `json:"token"`
+			ClientIP string `json:"client_ip"`
+			Label    string `json:"label"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+			writeJSONReply(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid tag request"})
+			return
+		}
+		if !TagDirectLabVisitor(req.Token, req.ClientIP, req.Label) {
+			writeJSONReply(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no matching direct lab session"})
+			return
+		}
+		writeJSONReply(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
 	// GET /api/tunnels/export: snapshot all tunnel configs and secrets on this server for panel backup.
 	mux.HandleFunc("/api/tunnels/export", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -1851,6 +1960,10 @@ func CmdAgent(args []string) error {
 	if *listen == "" {
 		*listen = "0.0.0.0:2083"
 	}
+
+	// Sweep any stale temporary Direct Config Lab directories or firewall rules
+	// left behind by an abrupt reboot or crash.
+	SweepStaleDirectLabs(defaultTunnelsDir)
 
 	// Panels this agent should call, if any were set up. Calling panels is in
 	// addition to the agent's own HTTPS port, and multiple panels are supported

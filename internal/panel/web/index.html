@@ -67,6 +67,10 @@
           <span>Websites</span>
           <span id="count-websites" class="tab-count" hidden>0</span>
         </button>
+        <button type="button" role="tab" id="tab-directlab" aria-controls="view-directlab" aria-selected="false" tabindex="-1">
+          <span>Direct Lab</span>
+          <span id="count-directlab" class="tab-count" hidden>0</span>
+        </button>
         <button type="button" role="tab" id="tab-dns" aria-controls="view-dns" aria-selected="false" tabindex="-1">
           <span>DNS</span>
           <span id="count-zones" class="tab-count" hidden>0</span>
@@ -242,6 +246,40 @@
         </div>
       </div>
       <div id="website-list" class="tunnels"></div>
+    </section>
+
+    <!-- DIRECT CONFIG LAB TAB -->
+    <section id="view-directlab" role="tabpanel" aria-labelledby="tab-directlab" hidden>
+      <div class="toolbar">
+        <div>
+          <h2>Direct Config Lab <span class="muted small">· Regional ISP &amp; DPI Tester</span></h2>
+          <p class="muted small">Launch an isolated, self-destructing Xray test matrix (Reality, Direct Real TLS + Decoy Website, Cloudflare CDN, Plain HTTP/WS, Shadowsocks) on any server with auto-provisioned Cloudflare subdomains &amp; Let's Encrypt SSL. Zero 3X-UI edits; all certs and temporary DNS records wipe automatically on expiry.</p>
+        </div>
+        <div class="actions">
+          <button type="button" id="dlab-refresh">Refresh Results</button>
+          <button type="button" id="dlab-new-btn" class="primary">+ Start Direct Test Lab</button>
+        </div>
+      </div>
+
+      <p id="dlab-error" class="error" role="alert"></p>
+
+      <div id="dlab-empty" class="card cf-setup-card" hidden>
+        <div class="card-head">
+          <h3>Test Direct Configs on Any Real Client ISP (Zero Login Needed)</h3>
+          <p class="muted small">Different cities and ISPs run different DPI rules. Instead of manually creating dozens of inbounds in 3X-UI, spin up a temporary isolated test lab in one click.</p>
+        </div>
+        <ol class="cf-steps">
+          <li>Pick any Foreign server with Xray / 3X-UI installed and choose an expiration timer (e.g. 30 min or 1 hour).</li>
+          <li>Optionally pick your Cloudflare domain to auto-create temporary Direct TLS (DNS-only) &amp; Cloudflare CDN subdomains with real Let's Encrypt SSL via DNS-01.</li>
+          <li>Send the <strong>zero-login Guest Test Link</strong> (or QR code) to your tester in another city — they import 1 subscription in v2rayNG / Hiddify / Streisand / v2rayN and tap <strong>Test All</strong>.</li>
+          <li>Watch live verified hits appear here with copyable 3X-UI settings. When stopped or expired, all temp certs, Xray processes, and Cloudflare DNS records are wiped automatically.</li>
+        </ol>
+        <div class="actions left">
+          <button type="button" id="dlab-empty-start" class="primary">+ Start Direct Test Lab</button>
+        </div>
+      </div>
+
+      <div id="dlab-list" class="dlab-list"></div>
     </section>
 
     <!-- DNS (CLOUDFLARE) TAB -->
@@ -3100,6 +3138,97 @@
       <button type="button" id="isp-scan-close" class="primary">Done</button>
     </div>
   </div>
+</dialog>
+
+<!-- Start Ephemeral Direct Config Lab dialog -->
+<dialog id="dlab-dialog" class="wide" aria-labelledby="dlab-title">
+  <form id="dlab-form" novalidate>
+    <div class="dialog-header">
+      <div>
+        <h2 id="dlab-title">Start Ephemeral Direct Config Lab</h2>
+        <p class="muted small">Runs an isolated temporary Xray instance on the target server without modifying 3X-UI. All temporary SSL certificates, firewall rules, and auto-created Cloudflare DNS records wipe automatically when expired or stopped.</p>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <div class="row2">
+        <div>
+          <label for="dlab-server">Target Server</label>
+          <select id="dlab-server" required></select>
+        </div>
+        <div>
+          <label for="dlab-ttl">Auto-Expire &amp; Wipe After</label>
+          <select id="dlab-ttl">
+            <option value="15">15 minutes</option>
+            <option value="30">30 minutes</option>
+            <option value="60" selected>1 hour (Recommended)</option>
+            <option value="120">2 hours</option>
+            <option value="360">6 hours</option>
+            <option value="720">12 hours</option>
+            <option value="1440">24 hours</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="dlab-probe-box" class="dlab-probe-box muted small" role="status" aria-live="polite">
+        Select a server to check Xray availability and free HTTPS ports…
+      </div>
+
+      <fieldset class="step-box">
+        <legend>Protocol &amp; Transport Matrix to Test</legend>
+        <div class="dlab-checks">
+          <label class="check-card">
+            <input type="checkbox" id="dlab-inc-reality" checked>
+            <span><strong>VLESS Reality</strong> — TCP Vision, XHTTP, gRPC on primary HTTPS port + alternate port test (no domain needed).</span>
+          </label>
+          <label class="check-card">
+            <input type="checkbox" id="dlab-inc-direct" checked>
+            <span><strong>Direct Real TLS + Live Decoy Website</strong> — VLESS Vision, WS, HTTPUpgrade, VMess-WS, XHTTP, gRPC &amp; Trojan using a DNS-only subdomain and real SSL.</span>
+          </label>
+          <label class="check-card">
+            <input type="checkbox" id="dlab-inc-cdn" checked>
+            <span><strong>Cloudflare CDN + Real TLS</strong> — VLESS WS, HTTPUpgrade, VMess-WS, XHTTP &amp; gRPC routed through Cloudflare's orange cloud (and serves the zero-login Guest Page even if direct IP is blocked).</span>
+          </label>
+          <label class="check-card">
+            <input type="checkbox" id="dlab-inc-plain" checked>
+            <span><strong>Plain / HTTP-Obfs &amp; Shadowsocks</strong> — VMess TCP + HTTP Header, VLESS WS (No TLS), and Shadowsocks-2022 baseline.</span>
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="step-box" id="dlab-domains-box">
+        <legend>Temporary Subdomains &amp; Auto Let's Encrypt SSL</legend>
+        <label for="dlab-cf-zone">Cloudflare Domain (Auto-Creates Temp DNS + Real SSL via DNS-01 + Auto-Deletes)</label>
+        <select id="dlab-cf-zone">
+          <option value="">Manual subdomains (no Cloudflare auto-DNS)</option>
+        </select>
+        <p id="dlab-cf-hint" class="muted small"></p>
+
+        <div class="row2">
+          <div id="dlab-direct-wrap">
+            <label for="dlab-direct-sub">Direct Real TLS Subdomain (DNS-Only)</label>
+            <input id="dlab-direct-sub" autocapitalize="none" spellcheck="false" placeholder="e.g. dl-aeza">
+            <span id="dlab-direct-preview" class="muted small dlab-preview"></span>
+          </div>
+          <div id="dlab-cdn-wrap">
+            <label for="dlab-cdn-sub">Cloudflare CDN Subdomain (Proxied)</label>
+            <input id="dlab-cdn-sub" autocapitalize="none" spellcheck="false" placeholder="e.g. cf-aeza">
+            <span id="dlab-cdn-preview" class="muted small dlab-preview"></span>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <label for="dlab-clean-cf">Clean Cloudflare IP Override <span class="muted">(optional — leave empty to connect via the CF CDN domain)</span></label>
+          <input id="dlab-clean-cf" autocapitalize="none" spellcheck="false" placeholder="e.g. 188.114.97.3">
+        </div>
+      </fieldset>
+
+      <p id="dlab-form-error" class="error" role="alert"></p>
+    </div>
+    <div class="dialog-footer actions">
+      <button type="button" id="dlab-cancel">Cancel</button>
+      <button type="submit" id="dlab-submit" class="primary">Launch Temporary Lab</button>
+    </div>
+  </form>
 </dialog>
 
 <!-- Non-blocking bottom-right background activity dock -->

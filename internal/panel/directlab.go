@@ -1,0 +1,726 @@
+package panel
+
+// Panel-side orchestration for Ephemeral Direct Config Labs:
+//   - Auto-creates temporary Cloudflare DNS records (Direct DNS-only & CF CDN)
+//   - Issues an ephemeral Let's Encrypt SAN SSL certificate via DNS-01
+//   - Launches the isolated temporary Xray lab on the chosen target server
+//   - Serves a zero-login fallback Guest Test Page at /lab/<token>
+//   - Automatically stops the remote lab (wiping ephemeral SSL certs & files)
+//     and deletes every temporary Cloudflare DNS record on expiry or Stop.
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/Nima786/portbridge/internal/agent"
+)
+
+// DirectLabSession is persisted in state.json so temporary DNS records and
+// remote labs are still cleaned up reliably even across a panel restart.
+type DirectLabSession struct {
+	ID           string           `json:"id"`
+	GuestToken   string           `json:"guest_token"`
+	ServerID     string           `json:"server_id"`
+	ServerName   string           `json:"server_name"`
+	ServerAddr   string           `json:"server_addr"`
+	DirectDomain string           `json:"direct_domain,omitempty"`
+	CDNDomain    string           `json:"cdn_domain,omitempty"`
+	CleanCFIP    string           `json:"clean_cf_ip,omitempty"`
+	CertSource   string           `json:"cert_source,omitempty"`
+	HTTPSPort    int              `json:"https_port,omitempty"`
+	GuestURL     string           `json:"guest_url,omitempty"`
+	SubURL       string           `json:"sub_url,omitempty"`
+	PanelGuest   string           `json:"panel_guest_url,omitempty"`
+	PanelSub     string           `json:"panel_sub_url,omitempty"`
+	StartedAt    time.Time        `json:"started_at"`
+	ExpiresAt    time.Time        `json:"expires_at"`
+	CFRecords    []cfLabRecordRef `json:"cf_records,omitempty"`
+}
+
+type startDirectLabRequest struct {
+	ServerID       string   `json:"server_id"`
+	TTLMinutes     int      `json:"ttl_minutes"`
+	CFAccountID    string   `json:"cf_account_id"`
+	CFZoneID       string   `json:"cf_zone_id"`
+	CFZoneName     string   `json:"cf_zone_name"`
+	DirectSub      string   `json:"direct_sub"`
+	CDNSub         string   `json:"cdn_sub"`
+	CleanCFIP      string   `json:"clean_cf_ip"`
+	IncludeReality bool     `json:"include_reality"`
+	IncludeDirect  bool     `json:"include_direct"`
+	IncludeCDN     bool     `json:"include_cdn"`
+	IncludePlain   bool     `json:"include_plain"`
+	RealitySNIs    []string `json:"reality_snis,omitempty"`
+}
+
+func buildLabFQDN(raw, zoneName string) (string, error) {
+	s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	z := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zoneName)), ".")
+	if s == "" {
+		return "", nil
+	}
+	if z != "" {
+		if s == "@" || s == z {
+			return "", fmt.Errorf("use a temporary subdomain (like dl-test.%s), not the root domain %s", z, z)
+		}
+		if strings.HasSuffix(s, "."+z) {
+			// Already full FQDN inside zone.
+		} else if !strings.Contains(s, ".") {
+			s = s + "." + z
+		} else {
+			return "", fmt.Errorf("%q is not inside the selected Cloudflare zone %q", s, z)
+		}
+	}
+	if !validDomain(s) {
+		return "", fmt.Errorf("%q is not a valid subdomain name", s)
+	}
+	return s, nil
+}
+
+func (p *Panel) serverNameAndAddr(id string) (name, addr, ipv4 string, ok bool) {
+	if id == "this" {
+		st := p.store.get()
+		ov := agent.LocalOverview(p.tunnelsDir)
+		name = st.ThisName
+		if name == "" {
+			name = ov.Hostname
+		}
+		if len(ov.IPv4) > 0 {
+			addr = ov.IPv4[0]
+			ipv4 = ov.IPv4[0]
+		} else if len(ov.IPv6) > 0 {
+			addr = ov.IPv6[0]
+		}
+		if name == "" {
+			name = "This Server"
+		}
+		return name, addr, ipv4, true
+	}
+	srv, found := p.serverByID(id)
+	if !found {
+		return "", "", "", false
+	}
+	name = srv.Name
+	if name == "" {
+		name = srv.Address
+	}
+	addr = srv.Address
+	if ip := net.ParseIP(addr); ip != nil && ip.To4() != nil {
+		ipv4 = addr
+	} else {
+		p.fleet.mu.Lock()
+		if h := p.fleet.by[id]; h != nil && h.overview != nil && len(h.overview.IPv4) > 0 {
+			ipv4 = h.overview.IPv4[0]
+		}
+		p.fleet.mu.Unlock()
+		if ipv4 == "" {
+			rv4, _ := resolveAddressIPs(addr)
+			ipv4 = rv4
+		}
+	}
+	return name, addr, ipv4, true
+}
+
+func (p *Panel) panelBaseOrigin() string {
+	cfg := p.getConfig()
+	_, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil {
+		return ""
+	}
+	suffix := ":" + port
+	if port == "443" {
+		suffix = ""
+	}
+	if cfg.Domain != "" {
+		return "https://" + cfg.Domain + suffix
+	}
+	if u := publicURLFor(cfg); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	return ""
+}
+
+// handleListDirectLabs returns all active Direct Config Lab sessions enriched
+// with live status & access-log traffic counts from each target server.
+func (p *Panel) handleListDirectLabs(w http.ResponseWriter, r *http.Request, _ authed) {
+	sessions := p.store.get().DirectLabs
+	type labView struct {
+		Session DirectLabSession       `json:"session"`
+		Live    *agent.DirectLabStatus `json:"live,omitempty"`
+		Error   string                 `json:"error,omitempty"`
+	}
+	out := make([]labView, 0, len(sessions))
+	for _, s := range sessions {
+		lv := labView{Session: s}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		stCode, body, err := p.callServer(ctx, s.ServerID, http.MethodGet, "/api/directlab/status", nil, overviewLimit)
+		cancel()
+		if err != nil {
+			lv.Error = plainAgentError(err)
+		} else if stCode == http.StatusOK {
+			var live agent.DirectLabStatus
+			if jerr := json.Unmarshal(body, &live); jerr == nil {
+				lv.Live = &live
+			}
+		} else if stCode == http.StatusNotFound {
+			lv.Error = "Target server needs PortBridge v0.17.80+ for Direct Config Lab."
+		} else {
+			lv.Error = fmt.Sprintf("agent returned HTTP %d", stCode)
+		}
+		out = append(out, lv)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"labs": out})
+}
+
+// handleProbeDirectLab inspects a server's xray binary and free CF-compatible ports.
+func (p *Panel) handleProbeDirectLab(w http.ResponseWriter, r *http.Request, _ authed) {
+	var req struct {
+		ServerID string `json:"server_id"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.ServerID = strings.TrimSpace(req.ServerID)
+	if req.ServerID == "" {
+		writeErr(w, http.StatusBadRequest, "Select a server to inspect.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	status, body, err := p.callServer(ctx, req.ServerID, http.MethodGet, "/api/directlab/probe", nil, overviewLimit)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "Could not reach server: "+plainAgentError(err))
+		return
+	}
+	if status == http.StatusNotFound {
+		writeErr(w, http.StatusBadRequest, "This server is running an older PortBridge version. Update it to v0.17.80+ first.")
+		return
+	}
+	if status != http.StatusOK {
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("Server returned HTTP %d.", status))
+		return
+	}
+	var info agent.DirectLabProbeInfo
+	if err := json.Unmarshal(body, &info); err != nil {
+		writeErr(w, http.StatusBadGateway, "Invalid probe response from server.")
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+// handleStartDirectLab validates inputs and launches an async setup job that
+// creates temporary CF DNS records, issues an ephemeral Let's Encrypt SSL cert
+// via DNS-01, and starts the isolated Direct Config Lab on the target server.
+func (p *Panel) handleStartDirectLab(w http.ResponseWriter, r *http.Request, _ authed) {
+	var req startDirectLabRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.ServerID = strings.TrimSpace(req.ServerID)
+	req.CFAccountID = strings.TrimSpace(req.CFAccountID)
+	req.CFZoneID = strings.TrimSpace(req.CFZoneID)
+	req.CFZoneName = strings.TrimSpace(req.CFZoneName)
+	req.CleanCFIP = strings.TrimSpace(req.CleanCFIP)
+
+	srvName, srvAddr, srvIPv4, ok := p.serverNameAndAddr(req.ServerID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "That server is not in the panel.")
+		return
+	}
+	if req.TTLMinutes <= 0 {
+		req.TTLMinutes = 60
+	}
+	if req.TTLMinutes < 5 || req.TTLMinutes > 1440 {
+		writeErr(w, http.StatusBadRequest, "Expiration time must be between 5 minutes and 24 hours (1440 minutes).")
+		return
+	}
+
+	directFQDN, err := buildLabFQDN(req.DirectSub, req.CFZoneName)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "Direct TLS subdomain: "+err.Error())
+		return
+	}
+	cdnFQDN, err := buildLabFQDN(req.CDNSub, req.CFZoneName)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "Cloudflare CDN subdomain: "+err.Error())
+		return
+	}
+	if directFQDN != "" && cdnFQDN != "" && strings.EqualFold(directFQDN, cdnFQDN) {
+		writeErr(w, http.StatusBadRequest, "Direct Real TLS and Cloudflare CDN must use two different subdomains (one DNS-only and one Cloudflare-proxied).")
+		return
+	}
+	if req.CleanCFIP != "" && net.ParseIP(req.CleanCFIP) == nil {
+		writeErr(w, http.StatusBadRequest, "Clean Cloudflare IP must be a valid IPv4 or IPv6 address.")
+		return
+	}
+	if req.IncludeDirect && directFQDN == "" {
+		writeErr(w, http.StatusBadRequest, "Enter a Direct TLS subdomain (or uncheck Direct Real TLS).")
+		return
+	}
+	if req.IncludeCDN && cdnFQDN == "" {
+		writeErr(w, http.StatusBadRequest, "Enter a Cloudflare CDN subdomain (or uncheck Cloudflare CDN).")
+		return
+	}
+	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain {
+		writeErr(w, http.StatusBadRequest, "Select at least one protocol group to test.")
+		return
+	}
+	if req.CFZoneID != "" && !validCFID(req.CFZoneID) {
+		writeErr(w, http.StatusBadRequest, "Invalid Cloudflare zone ID.")
+		return
+	}
+
+	id := newID(9)
+	j := &job{started: time.Now()}
+	p.jobsMu.Lock()
+	p.jobs[id] = j
+	for k, o := range p.jobs {
+		if k != id && o.view().Done && time.Since(o.started) > 15*time.Minute {
+			delete(p.jobs, k)
+		}
+	}
+	p.jobsMu.Unlock()
+	go func() {
+		sessID, err := p.runStartDirectLab(j, req, srvName, srvAddr, srvIPv4, directFQDN, cdnFQDN)
+		j.finish(sessID, err)
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"job": id})
+}
+
+func (p *Panel) runStartDirectLab(
+	j *job,
+	req startDirectLabRequest,
+	srvName, srvAddr, srvIPv4, directFQDN, cdnFQDN string,
+) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	// 1. Probe target server first so we fail fast before touching DNS or Let's Encrypt.
+	j.say("Checking Xray-core and free ports on %s...", srvName)
+	stCode, body, err := p.callServer(ctx, req.ServerID, http.MethodGet, "/api/directlab/probe", nil, overviewLimit)
+	if err != nil {
+		return "", fmt.Errorf("could not reach %s: %s", srvName, plainAgentError(err))
+	}
+	if stCode == http.StatusNotFound {
+		return "", fmt.Errorf("%s is running an older PortBridge version; update it to v0.17.80+ first", srvName)
+	}
+	if stCode != http.StatusOK {
+		return "", fmt.Errorf("%s answered HTTP %d when checking lab readiness", srvName, stCode)
+	}
+	var probe agent.DirectLabProbeInfo
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return "", errors.New("could not read lab probe response from server")
+	}
+	if !probe.XrayFound {
+		return "", fmt.Errorf("xray-core was not found on %s (expected 3X-UI /usr/local/x-ui/bin/xray-* or /usr/local/bin/xray)", srvName)
+	}
+	j.say("Found Xray %s on %s.", probe.XrayVersion, srvName)
+
+	// 2. Stop and clean up any previous Direct Lab session on this same server first.
+	for _, old := range p.store.get().DirectLabs {
+		if old.ServerID == req.ServerID {
+			j.say("Cleaning up previous temporary lab %s on %s...", old.ID, srvName)
+			_, _ = p.stopAndCleanDirectLab(ctx, old.ID)
+		}
+	}
+
+	// 3. Auto-create temporary Cloudflare DNS records & issue ephemeral Let's Encrypt SSL via DNS-01.
+	var cfRefs []cfLabRecordRef
+	var cfTok string
+	rollbackCF := true
+	defer func() {
+		if !rollbackCF || len(cfRefs) == 0 {
+			return
+		}
+		dctx, dcancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer dcancel()
+		for _, rec := range cfRefs {
+			if rec.CreatedByLab {
+				_ = deleteLabCFRecord(dctx, cfTok, rec.ZoneID, rec.RecordID)
+			}
+		}
+	}()
+
+	var certPEM, keyPEM, certSource string
+	var sslDomains []string
+	if req.IncludeDirect && directFQDN != "" {
+		sslDomains = append(sslDomains, directFQDN)
+	}
+	if req.IncludeCDN && cdnFQDN != "" {
+		sslDomains = append(sslDomains, cdnFQDN)
+	}
+
+	if req.CFZoneID != "" && len(sslDomains) > 0 {
+		acct, tok, err := p.cfTokenFor(req.CFAccountID)
+		if err != nil {
+			return "", fmt.Errorf("Cloudflare account error: %w", err)
+		}
+		cfTok = tok
+		dnsIP := srvIPv4
+		if dnsIP == "" {
+			dnsIP = srvAddr
+		}
+		if req.IncludeDirect && directFQDN != "" {
+			j.say("Creating temporary DNS-only A record %s -> %s in Cloudflare...", directFQDN, dnsIP)
+			ref, err := ensureLabCFRecord(ctx, cfTok, acct.ID, req.CFZoneID, directFQDN, dnsIP, false)
+			if err != nil {
+				return "", err
+			}
+			cfRefs = append(cfRefs, ref)
+		}
+		if req.IncludeCDN && cdnFQDN != "" {
+			j.say("Creating temporary Cloudflare-proxied (CDN) A record %s -> %s...", cdnFQDN, dnsIP)
+			ref, err := ensureLabCFRecord(ctx, cfTok, acct.ID, req.CFZoneID, cdnFQDN, dnsIP, true)
+			if err != nil {
+				return "", err
+			}
+			cfRefs = append(cfRefs, ref)
+		}
+
+		j.say("Issuing ephemeral Let's Encrypt SSL certificate via Cloudflare DNS-01 for %s (takes ~15–25s)...", strings.Join(sslDomains, ", "))
+		cfg := p.getConfig()
+		cPEM, kPEM, err := issueLabCertViaCloudflareDNS01(ctx, p.dir, cfg.ACMEDirectory, cfg.Email, cfTok, req.CFZoneID, sslDomains)
+		if err != nil {
+			return "", fmt.Errorf("could not issue temporary Let's Encrypt SSL: %w", err)
+		}
+		certPEM = cPEM
+		keyPEM = kPEM
+		certSource = "letsencrypt-dns01"
+		j.say("Ephemeral Let's Encrypt SSL certificate issued (will auto-wipe on expiry).")
+	}
+
+	// 4. Launch isolated Direct Config Lab on the target server.
+	sessionID := "lab_" + newID(6)
+	guestToken := newID(16)
+	startReq := agent.DirectLabStartRequest{
+		SessionID:      sessionID,
+		GuestToken:     guestToken,
+		ServerAddr:     srvAddr,
+		DirectDomain:   directFQDN,
+		CDNDomain:      cdnFQDN,
+		CleanCFIP:      req.CleanCFIP,
+		CertPEM:        certPEM,
+		KeyPEM:         keyPEM,
+		CertSource:     certSource,
+		TTLSeconds:     req.TTLMinutes * 60,
+		IncludeReality: req.IncludeReality,
+		IncludeDirect:  req.IncludeDirect,
+		IncludeCDN:     req.IncludeCDN,
+		IncludePlain:   req.IncludePlain,
+		RealitySNIs:    req.RealitySNIs,
+	}
+	j.say("Starting isolated Direct Config Lab on %s (expires in %d min)...", srvName, req.TTLMinutes)
+	var live agent.DirectLabStatus
+	stCode, err = p.callJSON(ctx, req.ServerID, "/api/directlab/start", startReq, &live)
+	if err != nil {
+		return "", fmt.Errorf("starting direct lab on %s: %w", srvName, err)
+	}
+	if stCode != http.StatusOK || !live.Active {
+		if live.Error != "" {
+			return "", errors.New(live.Error)
+		}
+		return "", fmt.Errorf("server failed to start Direct Config Lab (HTTP %d)", stCode)
+	}
+
+	panelOrigin := p.panelBaseOrigin()
+	var panelGuest, panelSub string
+	if panelOrigin != "" {
+		panelGuest = panelOrigin + "/lab/" + guestToken
+		panelSub = panelGuest + "/sub"
+	}
+	guestURL := live.GuestURL
+	subURL := live.SubURL
+	if guestURL == "" {
+		guestURL = panelGuest
+		subURL = panelSub
+	}
+
+	now := time.Now().UTC()
+	sess := DirectLabSession{
+		ID:           sessionID,
+		GuestToken:   guestToken,
+		ServerID:     req.ServerID,
+		ServerName:   srvName,
+		ServerAddr:   srvAddr,
+		DirectDomain: directFQDN,
+		CDNDomain:    cdnFQDN,
+		CleanCFIP:    req.CleanCFIP,
+		CertSource:   live.CertSource,
+		HTTPSPort:    live.HTTPSPort,
+		GuestURL:     guestURL,
+		SubURL:       subURL,
+		PanelGuest:   panelGuest,
+		PanelSub:     panelSub,
+		StartedAt:    now,
+		ExpiresAt:    now.Add(time.Duration(req.TTLMinutes) * time.Minute),
+		CFRecords:    cfRefs,
+	}
+	if err := p.store.update(func(st *State) error {
+		st.DirectLabs = append(st.DirectLabs, sess)
+		return nil
+	}); err != nil {
+		_, _, _ = p.callServer(ctx, req.ServerID, http.MethodPost, "/api/directlab/stop", nil, overviewLimit)
+		return "", fmt.Errorf("saving lab session: %w", err)
+	}
+
+	rollbackCF = false
+	j.say("Direct Config Lab is live with %d test configs on %s! Zero-login Guest Link ready.", len(live.Configs), srvName)
+	logf("started direct config lab %s on %q (%d configs, expires %s)", sessionID, srvName, len(live.Configs), sess.ExpiresAt.Format(time.RFC3339))
+	return sessionID, nil
+}
+
+// handleStopDirectLab immediately stops a lab session, wipes remote ephemeral
+// certs & Xray files, and deletes all temporary Cloudflare DNS records.
+func (p *Panel) handleStopDirectLab(w http.ResponseWriter, r *http.Request, _ authed) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "Missing lab session ID.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	deletedDNS, err := p.stopAndCleanDirectLab(ctx, id)
+	if err != nil {
+		if errors.Is(err, errNoServer) {
+			writeErr(w, http.StatusNotFound, "That Direct Lab session was not found.")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"deleted_dns": deletedDNS,
+	})
+}
+
+func (p *Panel) stopAndCleanDirectLab(ctx context.Context, sessionID string) (int, error) {
+	var target DirectLabSession
+	found := false
+	for _, s := range p.store.get().DirectLabs {
+		if s.ID == sessionID {
+			target = s
+			found = true
+			break
+		}
+	}
+	if !found {
+		return 0, errNoServer
+	}
+
+	// 1. Stop isolated xray + wipe ephemeral certs & firewall rules on target server.
+	sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+	_, _, _ = p.callServer(sctx, target.ServerID, http.MethodPost, "/api/directlab/stop", nil, overviewLimit)
+	scancel()
+
+	// 2. Delete every temporary Cloudflare DNS record created by this lab session.
+	deletedDNS := 0
+	for _, rec := range target.CFRecords {
+		if !rec.CreatedByLab {
+			continue
+		}
+		_, tok, err := p.cfTokenFor(rec.AccountID)
+		if err != nil {
+			continue
+		}
+		dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
+		if derr := deleteLabCFRecord(dctx, tok, rec.ZoneID, rec.RecordID); derr == nil {
+			deletedDNS++
+		}
+		dcancel()
+	}
+
+	// 3. Remove session from persistent state.json.
+	if err := p.store.update(func(st *State) error {
+		out := st.DirectLabs[:0]
+		for _, s := range st.DirectLabs {
+			if s.ID == sessionID {
+				continue
+			}
+			out = append(out, s)
+		}
+		st.DirectLabs = out
+		return nil
+	}); err != nil {
+		return deletedDNS, err
+	}
+
+	logf("stopped direct config lab %s on %q (wiped remote certs, deleted %d temp CF DNS record(s))",
+		target.ID, target.ServerName, deletedDNS)
+	return deletedDNS, nil
+}
+
+// runDirectLabReaper periodically cleans up expired lab sessions (deleting
+// temporary Cloudflare DNS records and ensuring remote certs are wiped).
+func (p *Panel) runDirectLabReaper(ctx context.Context) {
+	p.reapExpiredDirectLabs()
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			p.reapExpiredDirectLabs()
+		}
+	}
+}
+
+func (p *Panel) reapExpiredDirectLabs() {
+	now := time.Now().UTC()
+	for _, s := range p.store.get().DirectLabs {
+		if !s.ExpiresAt.IsZero() && now.After(s.ExpiresAt) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			_, _ = p.stopAndCleanDirectLab(ctx, s.ID)
+			cancel()
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Login Public Guest Test Portal on Panel (/lab/<token>...)
+// ---------------------------------------------------------------------------
+
+func (p *Panel) findDirectLabByToken(tok string) (DirectLabSession, bool) {
+	if tok == "" {
+		return DirectLabSession{}, false
+	}
+	now := time.Now().UTC()
+	var matched DirectLabSession
+	found := false
+	for _, s := range p.store.get().DirectLabs {
+		if subtle.ConstantTimeCompare([]byte(s.GuestToken), []byte(tok)) == 1 {
+			if s.ExpiresAt.IsZero() || now.Before(s.ExpiresAt) {
+				matched = s
+				found = true
+			}
+		}
+	}
+	return matched, found
+}
+
+func (p *Panel) handlePublicDirectLab(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/lab/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" || len(parts) > 2 {
+		http.NotFound(w, r)
+		return
+	}
+	token := parts[0]
+	subPath := ""
+	if len(parts) == 2 {
+		subPath = parts[1]
+	}
+
+	sess, ok := p.findDirectLabByToken(token)
+	if !ok {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		http.Error(w, "This temporary test link has expired or been stopped.", http.StatusNotFound)
+		return
+	}
+
+	clientIP := clientIPFromRequest(r)
+	basePrefix := "/lab/" + token
+	subURL := "https://" + r.Host + basePrefix + "/sub"
+	if sess.SubURL != "" {
+		subURL = sess.SubURL
+	}
+
+	switch subPath {
+	case "":
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		stCode, body, err := p.callServer(ctx, sess.ServerID, http.MethodGet, "/api/directlab/status", nil, overviewLimit)
+		cancel()
+		var live agent.DirectLabStatus
+		if err == nil && stCode == http.StatusOK {
+			_ = json.Unmarshal(body, &live)
+		}
+		if !live.Active {
+			live.RemainingSec = max(0, int(time.Until(sess.ExpiresAt).Seconds()))
+		}
+		agent.RenderGuestLabPage(w, live, subURL, clientIP, r.URL.Query().Get("saved") == "1", basePrefix)
+
+	case "sub":
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		q := "/api/directlab/sub?token=" + url.QueryEscape(token) + "&client_ip=" + url.QueryEscape(clientIP)
+		stCode, body, err := p.callServer(ctx, sess.ServerID, http.MethodGet, q, nil, overviewLimit)
+		cancel()
+		if err != nil || stCode != http.StatusOK {
+			http.Error(w, "Subscription temporarily unavailable.", http.StatusBadGateway)
+			return
+		}
+		var rep struct {
+			OK  bool   `json:"ok"`
+			Sub string `json:"sub"`
+		}
+		if err := json.Unmarshal(body, &rep); err != nil || !rep.OK {
+			http.Error(w, "Subscription expired.", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		titleB64 := base64.StdEncoding.EncodeToString([]byte("Direct-Lab-" + sess.ServerName))
+		w.Header().Set("Profile-Title", "base64:"+titleB64)
+		w.Header().Set("Profile-Update-Interval", "1")
+		_, _ = io.WriteString(w, rep.Sub)
+
+	case "qr.svg":
+		svg, err := agent.GenerateQRSVG(subURL)
+		if err != nil {
+			http.Error(w, "qr generation failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		_, _ = io.WriteString(w, svg)
+
+	case "tag":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		_ = r.ParseForm()
+		lbl := strings.TrimSpace(r.FormValue("label"))
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		_, _ = p.callJSON(ctx, sess.ServerID, "/api/directlab/tag", map[string]string{
+			"token":     token,
+			"client_ip": clientIP,
+			"label":     lbl,
+		}, nil)
+		cancel()
+		http.Redirect(w, r, basePrefix+"?saved=1", http.StatusSeeOther)
+
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func clientIPFromRequest(r *http.Request) string {
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		return cf
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first := strings.TrimSpace(strings.Split(xff, ",")[0])
+		if first != "" {
+			return first
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}

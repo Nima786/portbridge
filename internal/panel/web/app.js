@@ -382,7 +382,7 @@
 
   // ------------------------------------------------------------------- tabs
 
-  const TABS = ['servers', 'tunnels', 'websites', 'dns', 'settings'];
+  const TABS = ['servers', 'tunnels', 'websites', 'directlab', 'dns', 'settings'];
   let cfLoadedOnce = false;
 
   function isWebsiteBridge(t) {
@@ -515,6 +515,8 @@
         await Promise.all([loadServers(bg), loadTunnels(bg)]);
       } else if (currentTab === 'tunnels' || currentTab === 'websites') {
         await Promise.all([loadTunnels(bg), loadServers(bg)]);
+      } else if (currentTab === 'directlab') {
+        await Promise.all([loadServers(bg), loadDirectLabs(bg)]);
       } else if (currentTab === 'dns') {
         await Promise.all([loadServers(bg), loadCloudflare(false)]);
       } else {
@@ -8465,6 +8467,412 @@
         if ($('isp-termux-msg')) $('isp-termux-msg').textContent = 'Copied to clipboard.';
       } catch (_) {
         if ($('isp-termux-msg')) $('isp-termux-msg').textContent = 'Select and copy the command above.';
+      }
+    });
+  }
+
+  // ------------------------------------------------ direct config lab (ephemeral)
+
+  let dlabZonesCache = [];
+  let dlabSessionsCache = [];
+
+  function dlabRandSuffix() {
+    const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+    let out = '';
+    for (let i = 0; i < 4; i++) out += chars[Math.floor(Math.random() * chars.length)];
+    return out;
+  }
+
+  function dlabFormatRemain(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    if (s <= 0) return 'Expiring now';
+    const h = Math.floor(s / 3600);
+    const m = Math.ceil((s % 3600) / 60);
+    if (h > 0) return `${h}h ${m}m left`;
+    return `${m}m left`;
+  }
+
+  function dlabCategoryLabel(cat) {
+    switch (cat) {
+      case 'reality': return 'Reality';
+      case 'direct-tls': return 'Direct Real TLS';
+      case 'cf-cdn': return 'CF CDN';
+      case 'plain': return 'Plain / Baseline';
+      default: return cat || 'Config';
+    }
+  }
+
+  function dlabCertLabel(src) {
+    switch (src) {
+      case 'letsencrypt-dns01': return "Let's Encrypt SSL (DNS-01 · Auto-Wipes)";
+      case 'existing-server-cert': return 'Existing Server SSL (Isolated Copy)';
+      case 'self-signed': return 'Temporary Origin SSL';
+      default: return '';
+    }
+  }
+
+  function renderDirectLabs(labs) {
+    dlabSessionsCache = labs || [];
+    const cnt = $('count-directlab');
+    if (cnt) {
+      cnt.textContent = String(dlabSessionsCache.length);
+      cnt.hidden = dlabSessionsCache.length === 0;
+    }
+    const list = $('dlab-list');
+    const empty = $('dlab-empty');
+    if (!list || !empty) return;
+
+    if (!dlabSessionsCache.length) {
+      empty.hidden = false;
+      list.replaceChildren();
+      return;
+    }
+    empty.hidden = true;
+
+    const cards = dlabSessionsCache.map((entry) => {
+      const s = entry.session || {};
+      const live = entry.live || null;
+      const cfgs = (live && Array.isArray(live.configs)) ? live.configs.slice() : [];
+      const visitors = (live && Array.isArray(live.visitors)) ? live.visitors : [];
+      const remSec = live && typeof live.remaining_sec === 'number'
+        ? live.remaining_sec
+        : Math.max(0, Math.round((Date.parse(s.expires_at) - Date.now()) / 1000));
+
+      const statusRank = { working: 0, handshake_only: 1, untested: 2 };
+      cfgs.sort((a, b) => {
+        const ra = statusRank[a.status] ?? 3;
+        const rb = statusRank[b.status] ?? 3;
+        if (ra !== rb) return ra - rb;
+        return (b.traffic_hits || 0) - (a.traffic_hits || 0);
+      });
+
+      const nWork = cfgs.filter((c) => c.status === 'working').length;
+      const nHs = cfgs.filter((c) => c.status === 'handshake_only').length;
+      const nUntested = cfgs.length - nWork - nHs;
+
+      const guestURL = s.guest_url || s.panel_guest_url || '';
+      const subURL = s.sub_url || s.panel_sub_url || '';
+      const qrSrc = s.guest_token ? `/lab/${encodeURIComponent(s.guest_token)}/qr.svg` : '';
+
+      const metaBadges = [
+        h('span', { class: 'badge badge-accent' }, s.server_addr || 'Server'),
+        live && live.xray_version ? h('span', { class: 'badge' }, `Xray ${live.xray_version}`) : null,
+        live && live.https_port ? h('span', { class: 'badge' }, `HTTPS :${live.https_port}`) : null,
+        dlabCertLabel(s.cert_source) ? h('span', { class: 'badge badge-ok' }, dlabCertLabel(s.cert_source)) : null,
+        h('span', { class: 'badge' }, dlabFormatRemain(remSec)),
+      ];
+
+      const cfCreated = (s.cf_records || []).filter((r) => r.created_by_lab);
+      const dnsLine = cfCreated.length
+        ? h('div', { class: 'badges' },
+            cfCreated.map((r) => h('span', { class: 'badge' },
+              `${r.name} (${r.proxied ? 'CF Proxied' : 'DNS-Only'} · auto-deletes)`)))
+        : null;
+
+      const notesBox = (live && Array.isArray(live.notes) && live.notes.length)
+        ? h('div', { class: 'muted small' }, live.notes.join(' '))
+        : null;
+
+      const guestInput = h('input', { type: 'text', readonly: true, value: guestURL, 'aria-label': 'Guest test page URL' });
+      const subInput = h('input', { type: 'text', readonly: true, value: subURL, 'aria-label': 'Subscription URL' });
+
+      const shareBox = h('div', { class: 'dlab-share-grid' },
+        h('div', { class: 'dlab-share-links' },
+          h('div', null,
+            h('strong', null, 'Zero-Login Guest Test Link (send to tester in another city — no panel login needed)'),
+            h('div', { class: 'dlab-link-row' },
+              guestInput,
+              h('button', { type: 'button', class: 'primary', onclick: (ev) => copyTextWithButton(guestURL, ev.currentTarget, 'Copy Guest Link') }, 'Copy Guest Link'),
+              guestURL ? h('a', { class: 'dlab-open-btn', href: guestURL, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : null)),
+          h('div', null,
+            h('strong', null, 'Direct V2Ray / Xray Subscription URL (v2rayNG · Hiddify · Streisand · v2rayN)'),
+            h('div', { class: 'dlab-link-row' },
+              subInput,
+              h('button', { type: 'button', onclick: (ev) => copyTextWithButton(subURL, ev.currentTarget, 'Copy Sub Link') }, 'Copy Sub Link'))),
+          dnsLine,
+          notesBox),
+        qrSrc
+          ? h('div', { class: 'dlab-qr-box' },
+              h('img', { src: qrSrc, alt: 'Subscription QR Code', width: '156', height: '156' }),
+              h('span', { class: 'dlab-qr-cap' }, 'Scan in v2rayNG / Hiddify'))
+          : null);
+
+      const visitorStrip = visitors.length
+        ? h('div', { class: 'dlab-visitors' },
+            h('span', { class: 'small muted' }, 'Testers seen:'),
+            visitors.map((v) => h('span', { class: 'badge badge-accent' },
+              `${v.label ? v.label + ' · ' : ''}${v.ip}${v.sub_fetches ? ` (${v.sub_fetches} sub)` : ''}`)))
+        : h('p', { class: 'small muted' }, 'No tester has opened the Guest Link or fetched the subscription yet. Results update automatically every 10 seconds.');
+
+      const cfgRows = cfgs.map((c) => {
+        const cls = c.status === 'working' ? ' is-working' : (c.status === 'handshake_only' ? ' is-handshake' : '');
+        const pillCls = c.status === 'working' ? 'badge badge-ok' : (c.status === 'handshake_only' ? 'badge' : 'meta-chip');
+        const pillTxt = c.status === 'working'
+          ? `Working · ${plural(c.traffic_hits || 0, 'hit')}`
+          : (c.status === 'handshake_only'
+            ? `Handshake Only (${c.handshakes || 0}) · Dropped?`
+            : 'Not hit yet');
+        const ipNote = (c.unique_ips && c.unique_ips.length)
+          ? h('span', { class: 'meta-chip mono', title: 'Client IPs that passed traffic' }, c.unique_ips.slice(0, 3).join(', '))
+          : null;
+        return h('div', { class: 'dlab-cfg-row' + cls },
+          h('div', { class: 'dlab-cfg-main' },
+            h('div', { class: 'dlab-cfg-top' },
+              h('span', { class: pillCls }, pillTxt),
+              h('strong', null, c.name),
+              h('span', { class: 'meta-chip' }, dlabCategoryLabel(c.category)),
+              h('span', { class: 'meta-chip mono' }, `:${c.port}`),
+              ipNote),
+            h('div', { class: 'dlab-cfg-recipe' }, c.recipe)),
+          h('div', { class: 'dlab-cfg-actions' },
+            h('button', { type: 'button', onclick: (ev) => copyTextWithButton(c.uri, ev.currentTarget, 'Copy URI') }, 'Copy URI'),
+            h('button', { type: 'button', onclick: (ev) => copyTextWithButton(c.recipe, ev.currentTarget, 'Copy 3X-UI Recipe') }, 'Copy 3X-UI Recipe')));
+      });
+
+      const errNote = entry.error
+        ? h('p', { class: 'problem' }, `Status warning: ${entry.error}`)
+        : null;
+
+      return h('article', { class: 'card dlab-card', 'data-scroll-anchor': 'dlab:' + s.id },
+        h('div', { class: 'dlab-head' },
+          h('div', null,
+            h('h3', null, `Direct Lab — ${s.server_name || s.server_addr}`),
+            h('div', { class: 'badges' }, metaBadges)),
+          h('div', { class: 'actions' },
+            h('button', {
+              type: 'button',
+              class: 'danger-text',
+              onclick: () => confirmStopDirectLab(s),
+            }, 'Stop & Wipe All'))),
+        errNote,
+        shareBox,
+        visitorStrip,
+        h('div', { class: 'dlab-score-summary' },
+          h('span', { class: 'badge badge-ok' }, `${nWork} Working`),
+          h('span', { class: 'badge' }, `${nHs} Handshake Only`),
+          h('span', { class: 'meta-chip' }, `${nUntested} Untested`),
+          h('span', { class: 'small muted' }, `(${cfgs.length} total test configs)`)),
+        h('div', { class: 'dlab-cfg-list' }, cfgRows));
+    });
+
+    keepFocus(() => list.replaceChildren(...cards));
+  }
+
+  async function loadDirectLabs(bg) {
+    try {
+      const data = await api('GET', '/api/directlab');
+      if ($('dlab-error')) $('dlab-error').textContent = '';
+      renderDirectLabs(data.labs || []);
+    } catch (e) {
+      if (!bg && $('dlab-error')) $('dlab-error').textContent = e.message;
+    }
+  }
+
+  function confirmStopDirectLab(s) {
+    const cfCnt = (s.cf_records || []).filter((r) => r.created_by_lab).length;
+    const cfMsg = cfCnt ? ` and delete ${plural(cfCnt, 'temporary Cloudflare DNS record')}` : '';
+    openConfirm(
+      `Stop & wipe Direct Lab on ${s.server_name || s.server_addr}?`,
+      `This stops the isolated temporary Xray instance, closes temporary lab ports, wipes all ephemeral SSL certificates/keys from the server${cfMsg}, and invalidates the Guest Test Link immediately.`,
+      'Stop & Wipe All',
+      async () => {
+        const res = await api('POST', '/api/directlab/' + encodeURIComponent(s.id) + '/stop');
+        await loadDirectLabs(false);
+        const delNote = res.deleted_dns ? ` Deleted ${plural(res.deleted_dns, 'temporary Cloudflare DNS record')}.` : '';
+        setStatus(`Direct Lab stopped and ephemeral SSL certificates wiped.${delNote}`);
+      },
+    );
+  }
+
+  function syncDlabDomainInputs() {
+    const incDir = $('dlab-inc-direct') && $('dlab-inc-direct').checked;
+    const incCDN = $('dlab-inc-cdn') && $('dlab-inc-cdn').checked;
+    if ($('dlab-domains-box')) $('dlab-domains-box').hidden = !incDir && !incCDN;
+    if ($('dlab-direct-wrap')) $('dlab-direct-wrap').hidden = !incDir;
+    if ($('dlab-cdn-wrap')) $('dlab-cdn-wrap').hidden = !incCDN;
+
+    const selVal = ($('dlab-cf-zone') && $('dlab-cf-zone').value) || '';
+    const zone = dlabZonesCache.find((z) => `${z.account_id}|${z.id}` === selVal) || null;
+    if ($('dlab-cf-hint')) {
+      $('dlab-cf-hint').textContent = zone
+        ? `Using Cloudflare zone "${zone.name}": PortBridge will auto-create temporary A record(s), issue an ephemeral Let's Encrypt SSL cert via DNS-01 (works even if port 80/443 are busy), and delete everything automatically when the lab expires.`
+        : 'Manual mode: enter full subdomain(s) already pointing to this server (reuses an existing SSL cert on the server if found, or falls back to a temporary cert). Connect Cloudflare in the DNS tab for 1-click auto-DNS & Let\'s Encrypt SSL.';
+    }
+    const fmtPreview = (raw, mode) => {
+      const v = (raw || '').trim().replace(/\.$/, '').toLowerCase();
+      if (!v) return '';
+      if (!zone) return `${v} (${mode})`;
+      const fqdn = v.includes('.') ? v : `${v}.${zone.name}`;
+      return `${fqdn} · ${mode}`;
+    };
+    if ($('dlab-direct-preview')) {
+      $('dlab-direct-preview').textContent = fmtPreview($('dlab-direct-sub').value, 'DNS-only · Real TLS + Decoy');
+    }
+    if ($('dlab-cdn-preview')) {
+      $('dlab-cdn-preview').textContent = fmtPreview($('dlab-cdn-sub').value, 'CF Proxied · Orange Cloud');
+    }
+    syncChoiceCards($('dlab-dialog'));
+  }
+
+  async function probeSelectedDlabServer() {
+    const box = $('dlab-probe-box');
+    const srvID = $('dlab-server') ? $('dlab-server').value : '';
+    if (!box || !srvID) return;
+    box.className = 'dlab-probe-box muted small';
+    box.textContent = 'Inspecting server for Xray-core and free HTTPS ports…';
+    try {
+      const info = await api('POST', '/api/directlab/probe', { server_id: srvID });
+      if (!info.xray_found) {
+        box.className = 'dlab-probe-box is-bad small';
+        box.textContent = 'Xray-core was not found on this server (expected 3X-UI /usr/local/x-ui/bin/xray-* or /usr/local/bin/xray). Pick another server or install 3X-UI/Xray first.';
+        return;
+      }
+      box.className = 'dlab-probe-box is-ok small';
+      const p443 = info.port_443_free
+        ? 'Port 443 is FREE (ideal — Reality + Direct Real TLS + Decoy Website + CF CDN will all share :443!)'
+        : `Port 443 is used${info.port_443_owner ? ' by ' + info.port_443_owner : ''} — lab will use free Cloudflare HTTPS port ${(info.free_cf_https && info.free_cf_https[0]) || 8443} safely without touching live services.`;
+      box.textContent = `Ready · Xray ${info.xray_version || 'detected'} found · ${p443}`;
+    } catch (e) {
+      box.className = 'dlab-probe-box is-bad small';
+      box.textContent = e.message;
+    }
+  }
+
+  async function openStartDirectLabDialog() {
+    if ($('dlab-form-error')) $('dlab-form-error').textContent = '';
+    if (!serversCache.length) {
+      await loadServers(false);
+    }
+    const sel = $('dlab-server');
+    const ordered = serversCache.slice().sort((a, b) => {
+      if (a.group === 'foreign' && b.group !== 'foreign') return -1;
+      if (b.group === 'foreign' && a.group !== 'foreign') return 1;
+      return (a.name || '').localeCompare(b.name || '');
+    });
+    if (!ordered.length) {
+      setStatus('Add a Foreign server first before starting a Direct Config Lab.', true);
+      return;
+    }
+    sel.replaceChildren(...ordered.map((s) => {
+      const role = s.group === 'foreign' ? 'Foreign' : (s.group === 'relay' ? 'Relay' : 'Server');
+      return h('option', { value: s.id }, `${s.name || s.address} (${role} · ${s.address || 'local'})${s.online ? '' : ' [offline]'}`);
+    }));
+
+    // Load Cloudflare zones for 1-click auto-DNS + Let's Encrypt DNS-01 SSL
+    const zSel = $('dlab-cf-zone');
+    dlabZonesCache = [];
+    try {
+      const zData = await api('GET', '/api/cf/zones');
+      dlabZonesCache = zData.zones || [];
+    } catch (_) {
+      dlabZonesCache = [];
+    }
+    const zOpts = [h('option', { value: '' }, 'Manual subdomains (no Cloudflare auto-DNS)')];
+    for (const z of dlabZonesCache) {
+      zOpts.push(h('option', { value: `${z.account_id}|${z.id}` }, `${z.name} (${z.account_name || 'Cloudflare'}) — Auto DNS + Let's Encrypt SSL`));
+    }
+    zSel.replaceChildren(...zOpts);
+    const suf = dlabRandSuffix();
+    if (dlabZonesCache.length > 0) {
+      zSel.value = `${dlabZonesCache[0].account_id}|${dlabZonesCache[0].id}`;
+      $('dlab-direct-sub').value = `dl-${suf}`;
+      $('dlab-cdn-sub').value = `cf-${suf}`;
+      $('dlab-inc-direct').checked = true;
+      $('dlab-inc-cdn').checked = true;
+    } else {
+      zSel.value = '';
+      $('dlab-direct-sub').value = '';
+      $('dlab-cdn-sub').value = '';
+      $('dlab-inc-direct').checked = false;
+      $('dlab-inc-cdn').checked = false;
+    }
+    $('dlab-inc-reality').checked = true;
+    $('dlab-inc-plain').checked = true;
+    $('dlab-clean-cf').value = '';
+
+    syncDlabDomainInputs();
+    openDialog($('dlab-dialog'));
+    probeSelectedDlabServer();
+  }
+
+  if ($('dlab-new-btn')) $('dlab-new-btn').addEventListener('click', openStartDirectLabDialog);
+  if ($('dlab-empty-start')) $('dlab-empty-start').addEventListener('click', openStartDirectLabDialog);
+  if ($('dlab-refresh')) $('dlab-refresh').addEventListener('click', () => loadDirectLabs(false));
+  if ($('dlab-cancel')) $('dlab-cancel').addEventListener('click', () => $('dlab-dialog').close());
+  if ($('dlab-server')) $('dlab-server').addEventListener('change', probeSelectedDlabServer);
+  for (const id of ['dlab-inc-reality', 'dlab-inc-direct', 'dlab-inc-cdn', 'dlab-inc-plain', 'dlab-cf-zone']) {
+    if ($(id)) $(id).addEventListener('change', syncDlabDomainInputs);
+  }
+  for (const id of ['dlab-direct-sub', 'dlab-cdn-sub']) {
+    if ($(id)) $(id).addEventListener('input', syncDlabDomainInputs);
+  }
+
+  if ($('dlab-form')) {
+    $('dlab-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const err = $('dlab-form-error');
+      err.textContent = '';
+
+      const srvID = $('dlab-server').value;
+      const ttlMin = Number($('dlab-ttl').value || 60);
+      const selZone = $('dlab-cf-zone').value || '';
+      const zone = dlabZonesCache.find((z) => `${z.account_id}|${z.id}` === selZone) || null;
+      const incReality = $('dlab-inc-reality').checked;
+      const incDirect = $('dlab-inc-direct').checked;
+      const incCDN = $('dlab-inc-cdn').checked;
+      const incPlain = $('dlab-inc-plain').checked;
+      const directSub = $('dlab-direct-sub').value.trim();
+      const cdnSub = $('dlab-cdn-sub').value.trim();
+      const cleanCF = $('dlab-clean-cf').value.trim();
+
+      if (!incReality && !incDirect && !incCDN && !incPlain) {
+        err.textContent = 'Select at least one test group.';
+        return;
+      }
+      if (incDirect && !directSub) {
+        err.textContent = 'Enter a Direct Real TLS subdomain (or uncheck Direct Real TLS).';
+        $('dlab-direct-sub').focus();
+        return;
+      }
+      if (incCDN && !cdnSub) {
+        err.textContent = 'Enter a Cloudflare CDN subdomain (or uncheck Cloudflare CDN).';
+        $('dlab-cdn-sub').focus();
+        return;
+      }
+
+      const btn = $('dlab-submit');
+      btn.disabled = true;
+      btn.classList.add('is-loading');
+      try {
+        const res = await api('POST', '/api/directlab/start', {
+          server_id: srvID,
+          ttl_minutes: ttlMin,
+          cf_account_id: zone ? zone.account_id : '',
+          cf_zone_id: zone ? zone.id : '',
+          cf_zone_name: zone ? zone.name : '',
+          direct_sub: incDirect ? directSub : '',
+          cdn_sub: incCDN ? cdnSub : '',
+          clean_cf_ip: cleanCF,
+          include_reality: incReality,
+          include_direct: incDirect,
+          include_cdn: incCDN,
+          include_plain: incPlain,
+        });
+        $('dlab-dialog').close();
+        selectTab('directlab', false);
+        const srvObj = serversCache.find((s) => s.id === srvID);
+        const srvName = (srvObj && (srvObj.name || srvObj.address)) || 'Server';
+        followJob(
+          res.job,
+          `Starting Direct Config Lab on ${srvName}`,
+          `Direct Config Lab is live on ${srvName}! Send the zero-login Guest Link or QR to your tester.`,
+          'Could not start Direct Config Lab.',
+        );
+      } catch (e) {
+        err.textContent = e.message;
+      } finally {
+        btn.classList.remove('is-loading');
+        btn.disabled = false;
       }
     });
   }

@@ -121,12 +121,22 @@ func (p *Panel) routes() http.Handler {
 	mux.HandleFunc("POST /api/backup/inspect", p.withAuth(p.handleBackupInspect))
 	mux.HandleFunc("POST /api/backup/restore", p.withAuth(p.handleBackupRestore))
 
+	mux.HandleFunc("GET /api/directlab", p.withAuth(p.handleListDirectLabs))
+	mux.HandleFunc("POST /api/directlab/probe", p.withAuth(p.handleProbeDirectLab))
+	mux.HandleFunc("POST /api/directlab/start", p.withAuth(p.handleStartDirectLab))
+	mux.HandleFunc("POST /api/directlab/{id}/stop", p.withAuth(p.handleStopDirectLab))
+
 	uiHandler := secureHeaders(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Remote agents always reach the callback hub at root /hub/..., regardless
 		// of any secret login path configured for human browser access.
 		if strings.HasPrefix(r.URL.Path, "/hub/") {
 			hubHandler.ServeHTTP(w, r)
+			return
+		}
+		// Zero-login, token-scoped Guest Test Portal for Direct Config Lab.
+		if strings.HasPrefix(r.URL.Path, "/lab/") {
+			p.handlePublicDirectLab(w, r)
 			return
 		}
 		bp := p.basePath()
