@@ -260,15 +260,16 @@ type NotifyConfig struct {
 
 // State is state.json.
 type State struct {
-	Admin      Admin                     `json:"admin"`
-	ThisGroup  string                    `json:"this_group"` // the group the panel's own server is in, if any
-	ThisName   string                    `json:"this_name"`
-	Servers    []Server                  `json:"servers"`
-	CFAccounts []CFAccount               `json:"cf_accounts,omitempty"`
-	AutoHeal   map[string]AutoHealConfig `json:"auto_heal,omitempty"`
-	Traffic    map[string]TunnelTraffic  `json:"traffic,omitempty"`
-	Notify     NotifyConfig              `json:"notify,omitempty"`
-	DirectLabs []DirectLabSession        `json:"direct_labs,omitempty"`
+	Admin            Admin                     `json:"admin"`
+	ThisGroup        string                    `json:"this_group"` // the group the panel's own server is in, if any
+	ThisName         string                    `json:"this_name"`
+	Servers          []Server                  `json:"servers"`
+	CFAccounts       []CFAccount               `json:"cf_accounts,omitempty"`
+	AutoHeal         map[string]AutoHealConfig `json:"auto_heal,omitempty"`
+	Traffic          map[string]TunnelTraffic  `json:"traffic,omitempty"`
+	Notify           NotifyConfig              `json:"notify,omitempty"`
+	DirectLabs       []DirectLabSession        `json:"direct_labs,omitempty"`
+	DirectLabHistory []DirectLabReport         `json:"direct_lab_history,omitempty"`
 }
 
 // store guards the state and saves every change at once.
@@ -327,6 +328,9 @@ func (s *store) get() State {
 		for i := range st.DirectLabs {
 			st.DirectLabs[i].CFRecords = append([]cfLabRecordRef(nil), s.st.DirectLabs[i].CFRecords...)
 		}
+	}
+	if len(s.st.DirectLabHistory) > 0 {
+		st.DirectLabHistory = append([]DirectLabReport(nil), s.st.DirectLabHistory...)
 	}
 	return st
 }

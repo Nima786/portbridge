@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -257,8 +258,27 @@ func defaultLabSingBoxStart(ctx context.Context, sbBin, cfgPath string) (*exec.C
 	tctx, tcancel := context.WithTimeout(ctx, 10*time.Second)
 	defer tcancel()
 	if out, err := exec.CommandContext(tctx, sbBin, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+		// Graceful fallback if a custom system sing-box binary was compiled without with_clash_api.
+		if strings.Contains(strings.ToLower(string(out)), "clash") {
+			if raw, rerr := os.ReadFile(cfgPath); rerr == nil {
+				var m map[string]any
+				if json.Unmarshal(raw, &m) == nil {
+					delete(m, "experimental")
+					if b, merr := json.MarshalIndent(m, "", "  "); merr == nil && os.WriteFile(cfgPath, b, 0o600) == nil {
+						tctx2, tcancel2 := context.WithTimeout(ctx, 10*time.Second)
+						out2, err2 := exec.CommandContext(tctx2, sbBin, "check", "-c", cfgPath).CombinedOutput()
+						tcancel2()
+						if err2 != nil {
+							return nil, fmt.Errorf("sing-box config check failed: %s", strings.TrimSpace(string(out2)))
+						}
+						goto runSB
+					}
+				}
+			}
+		}
 		return nil, fmt.Errorf("sing-box config check failed: %s", strings.TrimSpace(string(out)))
 	}
+runSB:
 	cmd := exec.CommandContext(ctx, sbBin, "run", "-c", cfgPath)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
@@ -286,13 +306,17 @@ type labPortHopRange struct {
 }
 
 // buildLabSingBoxConfig constructs the isolated sing-box JSON and test config
-// items for Hysteria2, Hysteria2 + Salamander + UDP Port-Hopping, TUIC v5, and
-// AnyTLS (on sing-box >= 1.12).
+// items for Hysteria2, Hysteria2 + Salamander + UDP Port-Hopping, TUIC v5,
+// AnyTLS (on sing-box >= 1.12), and an optional IPv6 Hysteria2 variant.
 func buildLabSingBoxConfig(
 	sbVer string,
 	logPath, certFile, keyFile string,
 	sni, connectHost string,
+	serverIPv6 string,
+	includeIPv6 bool,
 	insecure bool,
+	clashPort int,
+	clashSecret string,
 	usedPorts map[int]bool,
 	addCfg func(DirectLabConfigItem) *labConfigRuntime,
 ) (cfgJSON []byte, tcpPorts []int, udpPorts []int, hopRange *labPortHopRange, err error) {
@@ -341,7 +365,20 @@ func buildLabSingBoxConfig(
 	// 31. Hysteria2 (QUIC / HTTP/3)
 	hy2Pass := "pbhy2_" + labRandHex(8)
 	hy2Name := fmt.Sprintf("31-Hysteria2-QUIC-%d", hy2Port)
-	cHy2 := addCfg(DirectLabConfigItem{
+	hy2Users := []map[string]any{{"name": "c31-hy2-std", "password": hy2Pass}}
+	hy2Inbound := map[string]any{
+		"type":        "hysteria2",
+		"tag":         "c31-hy2-std",
+		"listen":      "::",
+		"listen_port": hy2Port,
+		"up_mbps":     200,
+		"down_mbps":   200,
+		"masquerade":  "https://www.samsung.com",
+		"users":       hy2Users,
+		"tls":         tlsBlock([]string{"h3"}),
+	}
+	hy2Deploy := buildSingBoxDeployJSON(hy2Inbound, sni)
+	addCfg(DirectLabConfigItem{
 		ID:        "c31-hy2-std",
 		Name:      hy2Name,
 		Category:  "nextgen",
@@ -353,24 +390,50 @@ func buildLabSingBoxConfig(
 		Recipe:    fmt.Sprintf("Standalone sing-box / Hysteria2 (Non-3X-UI): QUIC UDP · Port %d · SNI %s · Masquerade https://www.samsung.com", hy2Port, sni),
 		URI: fmt.Sprintf("hy2://%s@%s:%d?sni=%s&alpn=h3%s#%s",
 			url.QueryEscape(hy2Pass), connectHost, hy2Port, url.QueryEscape(sni), hy2Insecure, url.QueryEscape(hy2Name)),
+		DeployTarget: "sing-box",
+		DeployJSON:   hy2Deploy,
 	})
-	inbounds = append(inbounds, map[string]any{
-		"type":        "hysteria2",
-		"tag":         cHy2.item.ID,
-		"listen":      "::",
-		"listen_port": hy2Port,
-		"up_mbps":     200,
-		"down_mbps":   200,
-		"masquerade":  "https://www.samsung.com",
-		"users":       []map[string]any{{"name": cHy2.item.ID, "password": hy2Pass}},
-		"tls":         tlsBlock([]string{"h3"}),
-	})
+
+	// Optional IPv6 Hysteria2 sharing the same dual-stack ("::") QUIC listener with a dedicated user.
+	if includeIPv6 && serverIPv6 != "" {
+		hy2v6Pass := "pbhy2v6_" + labRandHex(8)
+		hy2v6Name := fmt.Sprintf("38-IPv6-Hysteria2-QUIC-%d", hy2Port)
+		hy2Users = append(hy2Users, map[string]any{"name": "c38-ipv6-hy2", "password": hy2v6Pass})
+		hy2Inbound["users"] = hy2Users
+		addCfg(DirectLabConfigItem{
+			ID:        "c38-ipv6-hy2",
+			Name:      hy2v6Name,
+			Category:  "ipv6",
+			Protocol:  "hysteria2",
+			Transport: "quic-udp",
+			Security:  "tls",
+			Port:      hy2Port,
+			SNI:       sni,
+			Recipe:    fmt.Sprintf("Standalone sing-box / Hysteria2 over IPv6 ([%s]): QUIC UDP · Port %d · SNI %s", serverIPv6, hy2Port, sni),
+			URI: fmt.Sprintf("hy2://%s@[%s]:%d?sni=%s&alpn=h3%s#%s",
+				url.QueryEscape(hy2v6Pass), serverIPv6, hy2Port, url.QueryEscape(sni), hy2Insecure, url.QueryEscape(hy2v6Name)),
+			DeployTarget: "sing-box",
+			DeployJSON:   hy2Deploy,
+		})
+	}
+	inbounds = append(inbounds, hy2Inbound)
 
 	// 32. Hysteria2 + Salamander Obfuscation + UDP Port-Hopping (31000-31099 -> hy2HopPort)
 	hy2HopPass := "pbhy2h_" + labRandHex(8)
 	salPass := "pbsal_" + labRandHex(8)
 	hy2HopName := fmt.Sprintf("32-Hysteria2-Salamander-PortHop-%d", hy2HopPort)
-	cHy2Hop := addCfg(DirectLabConfigItem{
+	hy2HopInbound := map[string]any{
+		"type":        "hysteria2",
+		"tag":         "c32-hy2-salamander-hop",
+		"listen":      "::",
+		"listen_port": hy2HopPort,
+		"up_mbps":     200,
+		"down_mbps":   200,
+		"obfs":        map[string]any{"type": "salamander", "password": salPass},
+		"users":       []map[string]any{{"name": "c32-hy2-salamander-hop", "password": hy2HopPass}},
+		"tls":         tlsBlock([]string{"h3"}),
+	}
+	addCfg(DirectLabConfigItem{
 		ID:        "c32-hy2-salamander-hop",
 		Name:      hy2HopName,
 		Category:  "nextgen",
@@ -382,24 +445,25 @@ func buildLabSingBoxConfig(
 		Recipe:    fmt.Sprintf("Standalone sing-box / Hysteria2 (Non-3X-UI): Salamander Obfs + UDP Port-Hop %d-%d -> %d · SNI %s", hopStart, hopEnd, hy2HopPort, sni),
 		URI: fmt.Sprintf("hy2://%s@%s:%d?obfs=salamander&obfs-password=%s&mport=%d-%d&sni=%s&alpn=h3%s#%s",
 			url.QueryEscape(hy2HopPass), connectHost, hy2HopPort, url.QueryEscape(salPass), hopStart, hopEnd, url.QueryEscape(sni), hy2Insecure, url.QueryEscape(hy2HopName)),
+		DeployTarget: "sing-box",
+		DeployJSON:   buildSingBoxDeployJSON(hy2HopInbound, sni),
 	})
-	inbounds = append(inbounds, map[string]any{
-		"type":        "hysteria2",
-		"tag":         cHy2Hop.item.ID,
-		"listen":      "::",
-		"listen_port": hy2HopPort,
-		"up_mbps":     200,
-		"down_mbps":   200,
-		"obfs":        map[string]any{"type": "salamander", "password": salPass},
-		"users":       []map[string]any{{"name": cHy2Hop.item.ID, "password": hy2HopPass}},
-		"tls":         tlsBlock([]string{"h3"}),
-	})
+	inbounds = append(inbounds, hy2HopInbound)
 
 	// 33. TUIC v5 (QUIC 0-RTT UDP, BBR)
 	tuicUUID := labNewUUID()
 	tuicPass := "pbtuic_" + labRandHex(8)
 	tuicName := fmt.Sprintf("33-TUIC-v5-QUIC-%d", tuicPort)
-	cTUIC := addCfg(DirectLabConfigItem{
+	tuicInbound := map[string]any{
+		"type":               "tuic",
+		"tag":                "c33-tuic-v5",
+		"listen":             "::",
+		"listen_port":        tuicPort,
+		"congestion_control": "bbr",
+		"users":              []map[string]any{{"name": "c33-tuic-v5", "uuid": tuicUUID, "password": tuicPass}},
+		"tls":                tlsBlock([]string{"h3"}),
+	}
+	addCfg(DirectLabConfigItem{
 		ID:        "c33-tuic-v5",
 		Name:      tuicName,
 		Category:  "nextgen",
@@ -411,16 +475,10 @@ func buildLabSingBoxConfig(
 		Recipe:    fmt.Sprintf("Standalone sing-box / TUIC v5 (Non-3X-UI): QUIC UDP · BBR · Port %d · SNI %s", tuicPort, sni),
 		URI: fmt.Sprintf("tuic://%s:%s@%s:%d?congestion_control=bbr&alpn=h3&sni=%s&udp_relay_mode=native%s#%s",
 			tuicUUID, url.QueryEscape(tuicPass), connectHost, tuicPort, url.QueryEscape(sni), tuicInsecure, url.QueryEscape(tuicName)),
+		DeployTarget: "sing-box",
+		DeployJSON:   buildSingBoxDeployJSON(tuicInbound, sni),
 	})
-	inbounds = append(inbounds, map[string]any{
-		"type":               "tuic",
-		"tag":                cTUIC.item.ID,
-		"listen":             "::",
-		"listen_port":        tuicPort,
-		"congestion_control": "bbr",
-		"users":              []map[string]any{{"name": cTUIC.item.ID, "uuid": tuicUUID, "password": tuicPass}},
-		"tls":                tlsBlock([]string{"h3"}),
-	})
+	inbounds = append(inbounds, tuicInbound)
 
 	// 34. AnyTLS (TCP TLS-in-TLS padding stealth — sing-box v1.12+)
 	if singBoxSupportsAnyTLS(sbVer) {
@@ -433,7 +491,15 @@ func buildLabSingBoxConfig(
 
 		anyPass := "pbany_" + labRandHex(8)
 		anyName := fmt.Sprintf("34-AnyTLS-Stealth-%d", anyPort)
-		cAny := addCfg(DirectLabConfigItem{
+		anyInbound := map[string]any{
+			"type":        "anytls",
+			"tag":         "c34-anytls",
+			"listen":      "::",
+			"listen_port": anyPort,
+			"users":       []map[string]any{{"name": "c34-anytls", "password": anyPass}},
+			"tls":         tlsBlock(nil),
+		}
+		addCfg(DirectLabConfigItem{
 			ID:        "c34-anytls",
 			Name:      anyName,
 			Category:  "nextgen",
@@ -445,15 +511,10 @@ func buildLabSingBoxConfig(
 			Recipe:    fmt.Sprintf("Standalone sing-box / AnyTLS (Non-3X-UI): TCP TLS Padding · Port %d · SNI %s", anyPort, sni),
 			URI: fmt.Sprintf("anytls://%s@%s:%d?sni=%s%s#%s",
 				url.QueryEscape(anyPass), connectHost, anyPort, url.QueryEscape(sni), anyInsecure, url.QueryEscape(anyName)),
+			DeployTarget: "sing-box",
+			DeployJSON:   buildSingBoxDeployJSON(anyInbound, sni),
 		})
-		inbounds = append(inbounds, map[string]any{
-			"type":        "anytls",
-			"tag":         cAny.item.ID,
-			"listen":      "::",
-			"listen_port": anyPort,
-			"users":       []map[string]any{{"name": cAny.item.ID, "password": anyPass}},
-			"tls":         tlsBlock(nil),
-		})
+		inbounds = append(inbounds, anyInbound)
 	}
 
 	sbCfg := map[string]any{
@@ -474,6 +535,14 @@ func buildLabSingBoxConfig(
 			},
 			"final": "direct",
 		},
+	}
+	if clashPort > 0 && clashSecret != "" {
+		sbCfg["experimental"] = map[string]any{
+			"clash_api": map[string]any{
+				"external_controller": fmt.Sprintf("127.0.0.1:%d", clashPort),
+				"secret":              clashSecret,
+			},
+		}
 	}
 
 	raw, err := json.MarshalIndent(sbCfg, "", "  ")
@@ -537,8 +606,14 @@ func parseSingBoxLog(logPath string, out map[string]labLogStat) {
 			userID := m[3]
 			cur := out[userID]
 			cur.hits++
-			if ip := connIP[connID]; ip != "" && !slices.Contains(cur.ips, ip) && len(cur.ips) < 32 {
-				cur.ips = append(cur.ips, ip)
+			if ip := connIP[connID]; ip != "" {
+				if !slices.Contains(cur.ips, ip) && len(cur.ips) < 32 {
+					cur.ips = append(cur.ips, ip)
+				}
+				if cur.hitsByIP == nil {
+					cur.hitsByIP = map[string]int64{}
+				}
+				cur.hitsByIP[ip]++
 			}
 			if tm := sbTimeRe.FindStringSubmatch(line); len(tm) == 2 {
 				cur.lastHit = tm[1]
@@ -546,6 +621,114 @@ func parseSingBoxLog(logPath string, out map[string]labLogStat) {
 			out[userID] = cur
 		}
 	}
+}
+
+type sbByteCounters struct {
+	mu      sync.Mutex
+	seen    map[string][2]int64 // connID -> last [up, down]
+	byTagUp map[string]int64
+	byTagDn map[string]int64
+}
+
+func newSBByteCounters() *sbByteCounters {
+	return &sbByteCounters{
+		seen:    map[string][2]int64{},
+		byTagUp: map[string]int64{},
+		byTagDn: map[string]int64{},
+	}
+}
+
+func (c *sbByteCounters) run(ctx context.Context, addr, secret string) {
+	if addr == "" || secret == "" {
+		return
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	tick := time.NewTicker(1500 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			c.pollOnce(ctx, client, addr, secret)
+		}
+	}
+}
+
+func (c *sbByteCounters) pollOnce(ctx context.Context, client *http.Client, addr, secret string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/connections", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var payload struct {
+		Connections []struct {
+			ID       string `json:"id"`
+			Upload   int64  `json:"upload"`
+			Download int64  `json:"download"`
+			Metadata struct {
+				Inbound     string `json:"inbound"`
+				InboundName string `json:"inboundName"`
+				SourceIP    string `json:"sourceIP"`
+			} `json:"metadata"`
+		} `json:"connections"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&payload); err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	active := make(map[string]bool, len(payload.Connections))
+	for _, conn := range payload.Connections {
+		if conn.ID == "" {
+			continue
+		}
+		active[conn.ID] = true
+		tag := conn.Metadata.InboundName
+		if tag == "" {
+			tag = conn.Metadata.Inbound
+		}
+		if tag == "" {
+			continue
+		}
+		if tag == "c31-hy2-std" {
+			if ip := net.ParseIP(strings.Trim(conn.Metadata.SourceIP, "[]")); ip != nil && ip.To4() == nil {
+				tag = "c38-ipv6-hy2"
+			}
+		}
+		prev := c.seen[conn.ID]
+		if conn.Upload > prev[0] {
+			c.byTagUp[tag] += conn.Upload - prev[0]
+			prev[0] = conn.Upload
+		}
+		if conn.Download > prev[1] {
+			c.byTagDn[tag] += conn.Download - prev[1]
+			prev[1] = conn.Download
+		}
+		c.seen[conn.ID] = prev
+	}
+	for id := range c.seen {
+		if !active[id] && len(c.seen) > 256 {
+			delete(c.seen, id)
+		}
+	}
+}
+
+func (c *sbByteCounters) totals(tag string) (up, dn int64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.byTagUp[tag], c.byTagDn[tag]
 }
 
 // buildLabFragmentProfileJSON constructs a complete standalone Xray client JSON

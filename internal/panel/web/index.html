@@ -286,6 +286,17 @@
       </div>
 
       <div id="dlab-list" class="dlab-list"></div>
+
+      <section id="dlab-history-wrap" class="dlab-history-wrap" hidden>
+        <div class="dlab-history-head">
+          <div>
+            <h3>Past Lab Reports <span id="dlab-history-count" class="meta-chip">0</span></h3>
+            <p class="muted small">Snapshots archived automatically whenever a lab stops or expires — export summaries, copy recipes/JSON, or push winning configs to 3X-UI anytime.</p>
+          </div>
+          <button type="button" id="dlab-history-clear" class="danger-text">Clear History</button>
+        </div>
+        <div id="dlab-history-list" class="dlab-list"></div>
+      </section>
     </section>
 
     <!-- DNS (CLOUDFLARE) TAB -->
@@ -3210,6 +3221,10 @@
             <input type="checkbox" id="dlab-inc-nextgen" checked>
             <span><strong>Next-Gen QUIC &amp; Anti-DPI (Non-3X-UI · sing-box)</strong> — Hysteria2 (QUIC/HTTP/3), Hysteria2 + Salamander + UDP Port-Hopping (31000–31099), TUIC v5, and AnyTLS. Auto-downloads isolated <code>sing-box</code> once (~15 MB); works in Hiddify, Streisand, V2Box &amp; v2rayN.</span>
           </label>
+          <label class="check-card" id="dlab-ipv6-card">
+            <input type="checkbox" id="dlab-inc-ipv6">
+            <span><strong>IPv6 Direct Variants (3–4 configs)</strong> — Adds focused IPv6 Reality Vision, Reality XHTTP, Direct TLS XHTTP &amp; Hysteria2 variants (zero extra ports; auto-enabled when the server has public IPv6). <span id="dlab-ipv6-note" class="muted"></span></span>
+          </label>
         </div>
         <div id="dlab-reality-wrap" class="field-block">
           <label for="dlab-reality-snis">Custom Reality Decoy SNIs <span class="muted">(optional — up to 3 comma-separated TLS 1.3 sites; leave empty for Samsung, Apple, Microsoft)</span></label>
@@ -3249,6 +3264,86 @@
     <div class="dialog-footer actions">
       <button type="button" id="dlab-cancel">Cancel</button>
       <button type="submit" id="dlab-submit" class="primary">Launch Temporary Lab</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlab-push-dialog" class="wide" aria-labelledby="dlab-push-title">
+  <form id="dlab-push-form" novalidate>
+    <div class="dialog-header">
+      <div>
+        <h2 id="dlab-push-title">Push Winning Config to 3X-UI</h2>
+        <p class="muted small">Creates this inbound directly in 3X-UI via its API. Your 3X-UI username, password, and 2FA code are used once in memory and are <strong>never saved or logged</strong>.</p>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <div id="dlab-push-cfg-label" class="dlab-probe-box is-ok small"></div>
+
+      <div class="row2">
+        <div>
+          <label for="dlab-push-route">API Connection Route</label>
+          <select id="dlab-push-route"></select>
+        </div>
+        <div>
+          <label for="dlab-push-url">3X-UI Panel Base URL</label>
+          <input id="dlab-push-url" type="url" autocapitalize="none" spellcheck="false" placeholder="http://127.0.0.1:2053/mybasepath" required>
+        </div>
+      </div>
+
+      <div class="row2">
+        <div>
+          <label for="dlab-push-user">3X-UI Username</label>
+          <input id="dlab-push-user" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="admin" required>
+        </div>
+        <div>
+          <label for="dlab-push-pass">3X-UI Password <span class="muted">(one-time · never saved)</span></label>
+          <input id="dlab-push-pass" type="password" autocomplete="off" required>
+        </div>
+      </div>
+
+      <div class="row2">
+        <div>
+          <label for="dlab-push-remark">New Inbound Remark</label>
+          <input id="dlab-push-remark" autocomplete="off" spellcheck="false" required>
+        </div>
+        <div>
+          <label for="dlab-push-port">Inbound Port <span class="muted">(pick a free port in 3X-UI)</span></label>
+          <input id="dlab-push-port" type="number" min="1" max="65535" required>
+        </div>
+      </div>
+
+      <div id="dlab-push-tls-wrap" class="row2" hidden>
+        <div>
+          <label for="dlab-push-cert">SSL Certificate File Path on Server</label>
+          <input id="dlab-push-cert" autocapitalize="none" spellcheck="false" placeholder="/etc/letsencrypt/live/domain/fullchain.pem">
+        </div>
+        <div>
+          <label for="dlab-push-key">SSL Private Key File Path on Server</label>
+          <input id="dlab-push-key" autocapitalize="none" spellcheck="false" placeholder="/etc/letsencrypt/live/domain/privkey.pem">
+        </div>
+      </div>
+
+      <div class="field-block">
+        <label for="dlab-push-2fa">2FA Code <span class="muted">(leave empty if 2FA is not enabled in 3X-UI)</span></label>
+        <input id="dlab-push-2fa" autocomplete="one-time-code" inputmode="numeric" placeholder="Optional 6-digit code">
+      </div>
+
+      <div class="dlab-checks">
+        <label class="check-card">
+          <input type="checkbox" id="dlab-push-fresh" checked>
+          <span><strong>Generate fresh UUID / password / Reality keys</strong> — Rotates credentials so production never shares temporary lab secrets.</span>
+        </label>
+        <label class="check-card">
+          <input type="checkbox" id="dlab-push-insecure" checked>
+          <span><strong>Allow self-signed HTTPS</strong> — Needed if your 3X-UI panel uses an IP certificate or self-signed TLS.</span>
+        </label>
+      </div>
+
+      <p id="dlab-push-error" class="error" role="alert"></p>
+    </div>
+    <div class="dialog-footer actions">
+      <button type="button" id="dlab-push-cancel">Cancel</button>
+      <button type="submit" id="dlab-push-submit" class="primary">Create Inbound in 3X-UI</button>
     </div>
   </form>
 </dialog>

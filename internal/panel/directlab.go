@@ -50,6 +50,51 @@ type DirectLabSession struct {
 	CleanupPending bool             `json:"cleanup_pending,omitempty"`
 }
 
+// DirectLabReportConfig stores a compact snapshot of one config's final test
+// result so saved lab history remains small in state.json while still allowing
+// recipe/JSON export and 3X-UI push for winning configs after auto-wipe.
+type DirectLabReportConfig struct {
+	ID           string           `json:"id"`
+	Name         string           `json:"name"`
+	Category     string           `json:"category"`
+	Protocol     string           `json:"protocol"`
+	Transport    string           `json:"transport"`
+	Security     string           `json:"security"`
+	Port         int              `json:"port"`
+	Status       string           `json:"status"`
+	TrafficHits  int64            `json:"traffic_hits"`
+	BytesUp      int64            `json:"bytes_up,omitempty"`
+	BytesDown    int64            `json:"bytes_down,omitempty"`
+	Sustained    bool             `json:"sustained,omitempty"`
+	UniqueIPs    []string         `json:"unique_ips,omitempty"`
+	HitsByIP     map[string]int64 `json:"hits_by_ip,omitempty"`
+	Recipe       string           `json:"recipe"`
+	DeployTarget string           `json:"deploy_target,omitempty"`
+	DeployJSON   string           `json:"deploy_json,omitempty"`
+}
+
+// DirectLabReport is an archived summary of a completed Direct Config Lab run.
+type DirectLabReport struct {
+	ID             string                   `json:"id"`
+	ServerID       string                   `json:"server_id"`
+	ServerName     string                   `json:"server_name"`
+	ServerAddr     string                   `json:"server_addr"`
+	ServerIPv6     string                   `json:"server_ipv6,omitempty"`
+	StartedAt      time.Time                `json:"started_at"`
+	EndedAt        time.Time                `json:"ended_at"`
+	EndReason      string                   `json:"end_reason"`
+	XrayVersion    string                   `json:"xray_version,omitempty"`
+	SingBoxVersion string                   `json:"singbox_version,omitempty"`
+	HTTPSPort      int                      `json:"https_port,omitempty"`
+	TotalConfigs   int                      `json:"total_configs"`
+	WorkingCount   int                      `json:"working_count"`
+	SustainedCount int                      `json:"sustained_count"`
+	Visitors       []agent.DirectLabVisitor `json:"visitors,omitempty"`
+	Configs        []DirectLabReportConfig  `json:"configs,omitempty"`
+}
+
+const maxDirectLabHistory = 20
+
 type startDirectLabRequest struct {
 	ServerID        string   `json:"server_id"`
 	TTLMinutes      int      `json:"ttl_minutes"`
@@ -66,6 +111,7 @@ type startDirectLabRequest struct {
 	IncludeUDP      bool     `json:"include_udp"`
 	IncludeFragment bool     `json:"include_fragment"`
 	IncludeNextGen  bool     `json:"include_nextgen"`
+	IncludeIPv6     bool     `json:"include_ipv6"`
 	RealitySNIs     []string `json:"reality_snis,omitempty"`
 }
 
@@ -174,9 +220,11 @@ func (p *Panel) activeDirectLabCount() int {
 }
 
 // handleListDirectLabs returns all active Direct Config Lab sessions enriched
-// with live status & access-log traffic counts from each target server.
+// with live status & access-log traffic counts from each target server, plus
+// saved finished lab reports.
 func (p *Panel) handleListDirectLabs(w http.ResponseWriter, r *http.Request, _ authed) {
-	sessions := p.store.get().DirectLabs
+	st := p.store.get()
+	sessions := st.DirectLabs
 	type labView struct {
 		Session DirectLabSession       `json:"session"`
 		Live    *agent.DirectLabStatus `json:"live,omitempty"`
@@ -205,7 +253,11 @@ func (p *Panel) handleListDirectLabs(w http.ResponseWriter, r *http.Request, _ a
 		}
 		out = append(out, lv)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"labs": out})
+	history := st.DirectLabHistory
+	if history == nil {
+		history = []DirectLabReport{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"labs": out, "history": history})
 }
 
 // handleProbeDirectLab inspects a server's xray binary and free CF-compatible ports.
@@ -383,7 +435,7 @@ func (p *Panel) runStartDirectLab(
 	for _, old := range p.store.get().DirectLabs {
 		if old.ServerID == req.ServerID {
 			j.say("Cleaning up previous temporary lab %s on %s...", old.ID, srvName)
-			_, _ = p.stopAndCleanDirectLab(ctx, old.ID)
+			_, _ = p.stopAndCleanDirectLabWithReason(ctx, old.ID, "replaced")
 		}
 	}
 
@@ -453,12 +505,22 @@ func (p *Panel) runStartDirectLab(
 	}
 
 	// 4. Launch isolated Direct Config Lab on the target server.
+	srvIPv6 := strings.TrimSpace(probe.IPv6)
+	if srvIPv6 == "" && req.ServerID != "this" {
+		if srv, ok := p.serverByID(req.ServerID); ok && len(srv.IPv6) > 0 {
+			srvIPv6 = strings.TrimSpace(srv.IPv6[0])
+		}
+	}
+	if req.IncludeIPv6 && srvIPv6 != "" {
+		j.say("Detected public IPv6 %s on %s — adding focused IPv6 direct test variants.", srvIPv6, srvName)
+	}
 	sessionID := "lab_" + newID(6)
 	guestToken := newID(16)
 	startReq := agent.DirectLabStartRequest{
 		SessionID:       sessionID,
 		GuestToken:      guestToken,
 		ServerAddr:      srvAddr,
+		ServerIPv6:      srvIPv6,
 		DirectDomain:    directFQDN,
 		CDNDomain:       cdnFQDN,
 		CleanCFIP:       req.CleanCFIP,
@@ -473,6 +535,7 @@ func (p *Panel) runStartDirectLab(
 		IncludeUDP:      req.IncludeUDP,
 		IncludeFragment: req.IncludeFragment,
 		IncludeNextGen:  req.IncludeNextGen,
+		IncludeIPv6:     req.IncludeIPv6 && srvIPv6 != "",
 		RealitySNIs:     req.RealitySNIs,
 	}
 	j.say("Starting isolated Direct Config Lab on %s (expires in %d min)...", srvName, req.TTLMinutes)
@@ -544,6 +607,179 @@ func (p *Panel) runStartDirectLab(
 	return sessionID, nil
 }
 
+// handleExtendDirectLab adds time (+30m / +60m, etc.) to an active Direct Lab
+// session on both the remote server and panel state without restarting anything.
+func (p *Panel) handleExtendDirectLab(w http.ResponseWriter, r *http.Request, _ authed) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "Missing lab session ID.")
+		return
+	}
+	var req struct {
+		AddMinutes int `json:"add_minutes"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.AddMinutes <= 0 {
+		req.AddMinutes = 30
+	}
+	if req.AddMinutes < 5 || req.AddMinutes > 720 {
+		writeErr(w, http.StatusBadRequest, "Extension must be between 5 and 720 minutes.")
+		return
+	}
+	var target DirectLabSession
+	found := false
+	for _, s := range p.store.get().DirectLabs {
+		if s.ID == id && !s.CleanupPending {
+			target = s
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeErr(w, http.StatusNotFound, "That Direct Lab session was not found.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	var live agent.DirectLabStatus
+	stCode, err := p.callJSON(ctx, target.ServerID, "/api/directlab/extend", map[string]any{
+		"session_id":  target.ID,
+		"add_seconds": req.AddMinutes * 60,
+	}, &live)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "Could not reach server to extend lab: "+plainAgentError(err))
+		return
+	}
+	if stCode == http.StatusNotFound {
+		writeErr(w, http.StatusBadRequest, "This server needs PortBridge v0.17.91+ to extend a running Direct Lab (or the lab already expired).")
+		return
+	}
+	if stCode != http.StatusOK || !live.Active {
+		msg := live.Error
+		if msg == "" {
+			msg = fmt.Sprintf("Server returned HTTP %d when extending Direct Lab.", stCode)
+		}
+		writeErr(w, http.StatusBadGateway, msg)
+		return
+	}
+	newExp, perr := time.Parse(time.RFC3339, live.ExpiresAt)
+	if perr != nil {
+		newExp = target.ExpiresAt.Add(time.Duration(req.AddMinutes) * time.Minute)
+	}
+	if err := p.store.update(func(st *State) error {
+		for i := range st.DirectLabs {
+			if st.DirectLabs[i].ID == id {
+				st.DirectLabs[i].ExpiresAt = newExp
+				break
+			}
+		}
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "Could not save new expiration time: "+err.Error())
+		return
+	}
+	logf("extended direct config lab %s on %q by +%dm (expires %s)", target.ID, target.ServerName, req.AddMinutes, newExp.Format(time.RFC3339))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"expires_at":    newExp.Format(time.RFC3339),
+		"remaining_sec": live.RemainingSec,
+	})
+}
+
+// handleDeleteDirectLabHistory removes a single archived Direct Lab report.
+func (p *Panel) handleDeleteDirectLabHistory(w http.ResponseWriter, r *http.Request, _ authed) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "Missing history report ID.")
+		return
+	}
+	removed := false
+	if err := p.store.update(func(st *State) error {
+		out := st.DirectLabHistory[:0]
+		for _, rep := range st.DirectLabHistory {
+			if rep.ID == id {
+				removed = true
+				continue
+			}
+			out = append(out, rep)
+		}
+		st.DirectLabHistory = out
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !removed {
+		writeErr(w, http.StatusNotFound, "That Direct Lab history report was not found.")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleClearDirectLabHistory deletes all archived Direct Lab reports.
+func (p *Panel) handleClearDirectLabHistory(w http.ResponseWriter, _ *http.Request, _ authed) {
+	if err := p.store.update(func(st *State) error {
+		st.DirectLabHistory = nil
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handlePushDirectLab3XUI sends a winning 3X-UI inbound JSON to a 3X-UI panel
+// using one-time credentials that are never persisted or logged. If server_id
+// is provided (not "direct"), the request is relayed over the encrypted agent
+// link to that server so even localhost (127.0.0.1) 3X-UI panels are reachable.
+func (p *Panel) handlePushDirectLab3XUI(w http.ResponseWriter, r *http.Request, _ authed) {
+	var req struct {
+		ServerID string `json:"server_id"`
+		agent.Push3XUIRequest
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	srvID := strings.TrimSpace(req.ServerID)
+	ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
+	defer cancel()
+
+	if srvID != "" && srvID != "direct" && srvID != "this" {
+		var out struct {
+			agent.Push3XUIResult
+			Error string `json:"error,omitempty"`
+		}
+		stCode, err := p.callJSON(ctx, srvID, "/api/directlab/push-3xui", req.Push3XUIRequest, &out)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, "Could not reach server agent: "+plainAgentError(err))
+			return
+		}
+		if stCode == http.StatusNotFound {
+			writeErr(w, http.StatusBadRequest, "Target server needs PortBridge v0.17.91+ for server-relayed 3X-UI push (switch Route to 'Direct from Panel' or update the server).")
+			return
+		}
+		if stCode != http.StatusOK || !out.OK {
+			msg := out.Error
+			if msg == "" {
+				msg = fmt.Sprintf("3X-UI push failed (HTTP %d).", stCode)
+			}
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
+		writeJSON(w, http.StatusOK, out.Push3XUIResult)
+		return
+	}
+
+	res, err := agent.PushInboundTo3XUI(ctx, req.Push3XUIRequest)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 // handleStopDirectLab immediately stops a lab session, wipes remote ephemeral
 // certs & Xray files, and deletes all temporary Cloudflare DNS records.
 func (p *Panel) handleStopDirectLab(w http.ResponseWriter, r *http.Request, _ authed) {
@@ -554,7 +790,7 @@ func (p *Panel) handleStopDirectLab(w http.ResponseWriter, r *http.Request, _ au
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	deletedDNS, err := p.stopAndCleanDirectLab(ctx, id)
+	deletedDNS, err := p.stopAndCleanDirectLabWithReason(ctx, id, "stopped")
 	if err != nil {
 		if errors.Is(err, errNoServer) {
 			writeErr(w, http.StatusNotFound, "That Direct Lab session was not found.")
@@ -570,6 +806,68 @@ func (p *Panel) handleStopDirectLab(w http.ResponseWriter, r *http.Request, _ au
 }
 
 func (p *Panel) stopAndCleanDirectLab(ctx context.Context, sessionID string) (int, error) {
+	return p.stopAndCleanDirectLabWithReason(ctx, sessionID, "stopped")
+}
+
+func buildDirectLabReport(target DirectLabSession, live *agent.DirectLabStatus, reason string) DirectLabReport {
+	rep := DirectLabReport{
+		ID:         target.ID,
+		ServerID:   target.ServerID,
+		ServerName: target.ServerName,
+		ServerAddr: target.ServerAddr,
+		StartedAt:  target.StartedAt,
+		EndedAt:    time.Now().UTC(),
+		EndReason:  reason,
+		HTTPSPort:  target.HTTPSPort,
+	}
+	if live == nil {
+		return rep
+	}
+	rep.ServerIPv6 = live.ServerIPv6
+	rep.XrayVersion = live.XrayVersion
+	rep.SingBoxVersion = live.SingBoxVersion
+	if live.HTTPSPort > 0 {
+		rep.HTTPSPort = live.HTTPSPort
+	}
+	rep.Visitors = append([]agent.DirectLabVisitor(nil), live.Visitors...)
+	rep.TotalConfigs = len(live.Configs)
+	rep.Configs = make([]DirectLabReportConfig, 0, len(live.Configs))
+	for _, c := range live.Configs {
+		if c.Status == "working" {
+			rep.WorkingCount++
+		}
+		if c.Sustained {
+			rep.SustainedCount++
+		}
+		dj := ""
+		if c.Status == "working" {
+			// Persist DeployJSON for winning configs so users can export or push to 3X-UI later.
+			dj = c.DeployJSON
+		}
+		rep.Configs = append(rep.Configs, DirectLabReportConfig{
+			ID:           c.ID,
+			Name:         c.Name,
+			Category:     c.Category,
+			Protocol:     c.Protocol,
+			Transport:    c.Transport,
+			Security:     c.Security,
+			Port:         c.Port,
+			Status:       c.Status,
+			TrafficHits:  c.TrafficHits,
+			BytesUp:      c.BytesUp,
+			BytesDown:    c.BytesDown,
+			Sustained:    c.Sustained,
+			UniqueIPs:    append([]string(nil), c.UniqueIPs...),
+			HitsByIP:     c.HitsByIP,
+			Recipe:       c.Recipe,
+			DeployTarget: c.DeployTarget,
+			DeployJSON:   dj,
+		})
+	}
+	return rep
+}
+
+func (p *Panel) stopAndCleanDirectLabWithReason(ctx context.Context, sessionID, reason string) (int, error) {
 	var target DirectLabSession
 	found := false
 	for _, s := range p.store.get().DirectLabs {
@@ -581,6 +879,24 @@ func (p *Panel) stopAndCleanDirectLab(ctx context.Context, sessionID string) (in
 	}
 	if !found {
 		return 0, errNoServer
+	}
+
+	// 0. Best-effort snapshot of final live test results BEFORE wiping the remote
+	// agent (skipped on CleanupPending retry tombstones so reports aren't duplicated).
+	var report *DirectLabReport
+	if !target.CleanupPending {
+		qctx, qcancel := context.WithTimeout(ctx, 4*time.Second)
+		stCode, body, qerr := p.callServer(qctx, target.ServerID, http.MethodGet, "/api/directlab/status", nil, overviewLimit)
+		qcancel()
+		var livePtr *agent.DirectLabStatus
+		if qerr == nil && stCode == http.StatusOK {
+			var live agent.DirectLabStatus
+			if json.Unmarshal(body, &live) == nil && (live.Active || len(live.Configs) > 0) {
+				livePtr = &live
+			}
+		}
+		r := buildDirectLabReport(target, livePtr, reason)
+		report = &r
 	}
 
 	// 1. Stop isolated xray + wipe ephemeral certs & firewall rules on target server.
@@ -612,7 +928,8 @@ func (p *Panel) stopAndCleanDirectLab(ctx context.Context, sessionID string) (in
 	}
 
 	// 3. Remove session from persistent state.json (or retain only failed CF
-	// records in a hidden CleanupPending tombstone for automatic retry).
+	// records in a hidden CleanupPending tombstone for automatic retry) and archive
+	// its final report in DirectLabHistory (newest first, max 20).
 	if err := p.store.update(func(st *State) error {
 		out := st.DirectLabs[:0]
 		for _, s := range st.DirectLabs {
@@ -628,6 +945,20 @@ func (p *Panel) stopAndCleanDirectLab(ctx context.Context, sessionID string) (in
 			out = append(out, s)
 		}
 		st.DirectLabs = out
+		if report != nil {
+			hist := make([]DirectLabReport, 0, len(st.DirectLabHistory)+1)
+			hist = append(hist, *report)
+			for _, existing := range st.DirectLabHistory {
+				if existing.ID == report.ID {
+					continue
+				}
+				hist = append(hist, existing)
+				if len(hist) >= maxDirectLabHistory {
+					break
+				}
+			}
+			st.DirectLabHistory = hist
+		}
 		return nil
 	}); err != nil {
 		return deletedDNS, err
@@ -664,7 +995,7 @@ func (p *Panel) reapExpiredDirectLabs() {
 	for _, s := range p.store.get().DirectLabs {
 		if s.CleanupPending || (!s.ExpiresAt.IsZero() && now.After(s.ExpiresAt)) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			_, _ = p.stopAndCleanDirectLab(ctx, s.ID)
+			_, _ = p.stopAndCleanDirectLabWithReason(ctx, s.ID, "expired")
 			cancel()
 		}
 	}
@@ -796,6 +1127,9 @@ func (p *Panel) handlePublicDirectLab(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		_, _ = io.WriteString(w, svg)
+
+	case "speedtest":
+		agent.ServeDirectLabSpeedTest(w, r)
 
 	case "tag":
 		if r.Method != http.MethodPost {

@@ -4480,9 +4480,132 @@ button.act-ctrl-btn {
   margin-top: .22rem;
   font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
 }
+.dlab-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .65rem;
+  flex-wrap: wrap;
+  padding: .55rem .72rem;
+  border-radius: var(--radius-sm);
+  background: var(--well);
+  border: 1px solid var(--line);
+}
+.dlab-filter-group {
+  display: flex;
+  align-items: center;
+  gap: .38rem;
+  flex-wrap: wrap;
+}
+.dlab-filter-bar select {
+  width: auto;
+  min-width: 11rem;
+  max-width: 18rem;
+  padding: .3rem 2rem .3rem .62rem;
+  font-size: .82rem;
+  min-height: 1.95rem;
+}
+.dlab-chip-btn {
+  min-height: 1.85rem;
+  padding: .2rem .62rem;
+  font-size: .78rem;
+  font-weight: 600;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  box-shadow: none;
+}
+.dlab-chip-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--line-strong);
+  background: var(--panel-3);
+}
+.dlab-chip-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+.dlab-sustained-badge {
+  font-weight: 700;
+}
+.dlab-matrix-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+.dlab-matrix {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .82rem;
+}
+.dlab-matrix th,
+.dlab-matrix td {
+  padding: .48rem .62rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+.dlab-matrix th {
+  background: var(--well);
+  color: var(--muted);
+  font-weight: 650;
+  font-size: .77rem;
+}
+.dlab-matrix tbody tr:last-child td {
+  border-bottom: none;
+}
+.dlab-matrix td.is-cell-ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  font-weight: 700;
+  text-align: center;
+}
+.dlab-matrix td.is-cell-none {
+  color: var(--muted);
+  opacity: .55;
+  text-align: center;
+}
+.dlab-matrix th.is-col-center {
+  text-align: center;
+}
+.dlab-history-wrap {
+  margin-top: 1.5rem;
+  display: grid;
+  gap: .85rem;
+}
+.dlab-history-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .75rem;
+  flex-wrap: wrap;
+}
+.dlab-hist-card summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  flex-wrap: wrap;
+}
+.dlab-hist-card summary::-webkit-details-marker {
+  display: none;
+}
+.dlab-hist-body {
+  margin-top: .85rem;
+  padding-top: .85rem;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: .65rem;
+}
 @media (max-width: 720px) {
   .dlab-share-grid { grid-template-columns: 1fr; }
   .dlab-qr-box { justify-self: center; }
+  .dlab-filter-bar select { width: 100%; max-width: none; }
 }
 
 @media (max-width: 600px) {

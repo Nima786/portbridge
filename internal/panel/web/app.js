@@ -8493,6 +8493,9 @@
 
   let dlabZonesCache = [];
   let dlabSessionsCache = [];
+  let dlabHistoryCache = [];
+  const dlabCardState = {};
+  let dlabPushContext = null;
 
   function dlabRandSuffix() {
     const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -8510,6 +8513,15 @@
     return `${m}m left`;
   }
 
+  function dlabFormatBytes(n) {
+    const b = Number(n) || 0;
+    if (b <= 0) return '';
+    if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${Math.max(1, Math.round(b / 1024))} KB`;
+    return `${b} B`;
+  }
+
   function dlabCategoryLabel(cat) {
     switch (cat) {
       case 'reality': return 'Reality';
@@ -8520,6 +8532,7 @@
       case 'xhttp-dual': return 'XHTTP Dual-Path (3X-UI)';
       case 'tls-fragment': return 'TLS Fragment (3X-UI)';
       case 'nextgen': return 'Next-Gen (Non-3X-UI)';
+      case 'ipv6': return 'IPv6 Direct';
       default: return cat || 'Config';
     }
   }
@@ -8530,6 +8543,224 @@
       case 'existing-server-cert': return 'Existing Server SSL (Isolated Copy)';
       case 'self-signed': return 'Temporary Origin SSL';
       default: return '';
+    }
+  }
+
+  function dlabBuildTesters(visitors, cfgs) {
+    const byIP = new Map();
+    for (const v of (visitors || [])) {
+      if (!v || !v.ip) continue;
+      byIP.set(v.ip, { ip: v.ip, label: v.label || '', subFetches: v.sub_fetches || 0 });
+    }
+    for (const c of (cfgs || [])) {
+      const hitMap = c.hits_by_ip || {};
+      for (const ip of Object.keys(hitMap)) {
+        if (ip && !byIP.has(ip)) byIP.set(ip, { ip, label: '', subFetches: 0 });
+      }
+      for (const ip of (c.unique_ips || [])) {
+        if (ip && !byIP.has(ip)) byIP.set(ip, { ip, label: '', subFetches: 0 });
+      }
+    }
+    return [...byIP.values()];
+  }
+
+  function dlabTesterDisplay(t) {
+    return t.label ? `${t.label} (${t.ip})` : t.ip;
+  }
+
+  function dlabTesterShort(t) {
+    return t.label || t.ip;
+  }
+
+  function dlabHitsForTester(c, ip) {
+    if (!ip || ip === 'all') return Number(c.traffic_hits) || 0;
+    if (c.hits_by_ip && typeof c.hits_by_ip[ip] === 'number') return c.hits_by_ip[ip];
+    if (Array.isArray(c.unique_ips) && c.unique_ips.includes(ip)) return 1;
+    return 0;
+  }
+
+  function dlabBuildMarkdownSummary(meta, cfgs, visitors) {
+    const testers = dlabBuildTesters(visitors, cfgs);
+    const working = (cfgs || []).filter((c) => c.status === 'working');
+    const sustained = working.filter((c) => c.sustained);
+    const lines = [
+      `# Direct Lab Report — ${meta.serverName || meta.serverAddr || 'Server'}`,
+      `- Server: ${meta.serverAddr || '-'}${meta.serverIPv6 ? ` (IPv6: ${meta.serverIPv6})` : ''}`,
+      `- Time: ${meta.timeLabel || new Date().toISOString()}`,
+      `- Results: ${working.length}/${(cfgs || []).length} working · ${sustained.length} sustained (>512 KB)`,
+    ];
+    if (testers.length) {
+      lines.push(`- Testers / ISPs: ${testers.map(dlabTesterDisplay).join(', ')}`);
+    }
+    lines.push('', '## Working Configs');
+    if (!working.length) {
+      lines.push('- None recorded yet.');
+    } else {
+      for (const c of working) {
+        const tot = (Number(c.bytes_up) || 0) + (Number(c.bytes_down) || 0);
+        const bw = tot > 0 ? ` · ${dlabFormatBytes(tot)}${c.sustained ? ' Sustained' : ' Ping'}` : '';
+        const ispNames = testers
+          .filter((t) => dlabHitsForTester(c, t.ip) > 0)
+          .map((t) => `${dlabTesterShort(t)}:${dlabHitsForTester(c, t.ip)}`);
+        const ispStr = ispNames.length ? ` [${ispNames.join(', ')}]` : '';
+        lines.push(`- **${c.name}** (${dlabCategoryLabel(c.category)} · :${c.port}) — ${c.traffic_hits || 0} hits${bw}${ispStr}`);
+        if (c.recipe) lines.push(`  - ${c.recipe}`);
+      }
+    }
+    if (testers.length > 1) {
+      lines.push('', '## Per-ISP Winners');
+      for (const t of testers) {
+        const won = working.filter((c) => dlabHitsForTester(c, t.ip) > 0).map((c) => c.name);
+        lines.push(`- **${dlabTesterDisplay(t)}**: ${won.length ? won.join(', ') : 'none'}`);
+      }
+    }
+    return lines.join('\n');
+  }
+
+  function dlabOpenPush3XUI(cfg, serverID, serverName, serverAddr) {
+    if (!cfg || !cfg.deploy_json) {
+      setStatus('This config does not have a 3X-UI inbound JSON payload.', true);
+      return;
+    }
+    dlabPushContext = { cfg, serverID: serverID || '', serverName: serverName || serverAddr || '' };
+    if ($('dlab-push-error')) $('dlab-push-error').textContent = '';
+    if ($('dlab-push-cfg-label')) {
+      $('dlab-push-cfg-label').textContent = `Config: ${cfg.name} (${dlabCategoryLabel(cfg.category)} · ${String(cfg.protocol || '').toUpperCase()} / ${cfg.transport || ''})`;
+    }
+
+    const routeSel = $('dlab-push-route');
+    const routeOpts = [];
+    if (serverID && serverID !== 'this') {
+      routeOpts.push(h('option', { value: serverID }, `Via ${serverName || serverAddr || 'Target Server'} Agent (recommended — reaches 127.0.0.1 & firewalled panels)`));
+    }
+    routeOpts.push(h('option', { value: 'direct' }, 'Direct from Panel host'));
+    routeSel.replaceChildren(...routeOpts);
+
+    // Pre-fill remark, suggested non-443 port (editable), and TLS cert paths if applicable.
+    const cleanRemark = `PB-${String(cfg.name || 'DirectLab').replace(/^\d+[a-z]?-/i, '')}`;
+    $('dlab-push-remark').value = cleanRemark;
+    $('dlab-push-port').value = String(cfg.port || 2053);
+    if (!$('dlab-push-url').value) {
+      $('dlab-push-url').value = serverID && serverID !== 'this' ? 'http://127.0.0.1:2053' : '';
+    }
+    $('dlab-push-pass').value = '';
+    $('dlab-push-2fa').value = '';
+    $('dlab-push-fresh').checked = true;
+    $('dlab-push-insecure').checked = true;
+
+    let isTLS = false;
+    let defCert = '';
+    let defKey = '';
+    try {
+      const parsed = JSON.parse(cfg.deploy_json);
+      const ss = typeof parsed.streamSettings === 'string' ? JSON.parse(parsed.streamSettings) : parsed.streamSettings;
+      if (ss && ss.security === 'tls') {
+        isTLS = true;
+        const c0 = ss.tlsSettings && Array.isArray(ss.tlsSettings.certificates) ? ss.tlsSettings.certificates[0] : null;
+        if (c0) {
+          defCert = c0.certificateFile || '';
+          defKey = c0.keyFile || '';
+        }
+      }
+    } catch (_) {}
+    if ($('dlab-push-tls-wrap')) $('dlab-push-tls-wrap').hidden = !isTLS;
+    if ($('dlab-push-cert')) $('dlab-push-cert').value = defCert;
+    if ($('dlab-push-key')) $('dlab-push-key').value = defKey;
+
+    syncChoiceCards($('dlab-push-dialog'));
+    openDialog($('dlab-push-dialog'));
+    $('dlab-push-url').focus();
+  }
+
+  function dlabConfigActionButtons(c, opts) {
+    const btns = [];
+    if (opts && opts.includeURI && c.uri) {
+      btns.push(h('button', {
+        type: 'button',
+        onclick: (ev) => copyTextWithButton(c.uri, ev.currentTarget, 'Copy URI'),
+      }, 'Copy URI'));
+    }
+    if (c.deploy_json) {
+      if (c.deploy_target === '3x-ui') {
+        btns.push(h('button', {
+          type: 'button',
+          title: 'Copy JSON ready to paste into 3X-UI -> Inbounds -> Import Inbound',
+          onclick: (ev) => copyTextWithButton(c.deploy_json, ev.currentTarget, 'Copy 3X-UI JSON'),
+        }, 'Copy 3X-UI JSON'));
+        btns.push(h('button', {
+          type: 'button',
+          class: 'primary',
+          title: 'Create this inbound directly via 3X-UI API (one-time credentials)',
+          onclick: () => dlabOpenPush3XUI(c, opts && opts.serverID, opts && opts.serverName, opts && opts.serverAddr),
+        }, 'Push to 3X-UI'));
+      } else if (c.deploy_target === 'sing-box') {
+        btns.push(h('button', {
+          type: 'button',
+          title: 'Copy standalone sing-box server JSON config',
+          onclick: (ev) => copyTextWithButton(c.deploy_json, ev.currentTarget, 'Copy sing-box JSON'),
+        }, 'Copy sing-box JSON'));
+      }
+    }
+    if (c.recipe) {
+      const lbl = c.deploy_target === 'sing-box' ? 'Copy Info' : 'Copy Recipe';
+      btns.push(h('button', {
+        type: 'button',
+        onclick: (ev) => copyTextWithButton(c.recipe, ev.currentTarget, lbl),
+      }, lbl));
+    }
+    return btns;
+  }
+
+  function dlabConfigStatusPill(c, testerIP) {
+    const hits = dlabHitsForTester(c, testerIP);
+    const totalBytes = (Number(c.bytes_up) || 0) + (Number(c.bytes_down) || 0);
+    const isWorking = testerIP && testerIP !== 'all' ? hits > 0 : c.status === 'working';
+    const isHS = (!testerIP || testerIP === 'all') && c.status === 'handshake_only';
+    if (isWorking) {
+      if ((!testerIP || testerIP === 'all') && c.sustained) {
+        return {
+          rowCls: ' is-working',
+          pillCls: 'badge badge-ok dlab-sustained-badge',
+          text: `Sustained · ${dlabFormatBytes(totalBytes)} · ${plural(hits, 'hit')}`,
+        };
+      }
+      if ((!testerIP || testerIP === 'all') && totalBytes > 0) {
+        return {
+          rowCls: ' is-working',
+          pillCls: 'badge badge-ok',
+          text: `Working (Ping) · ${dlabFormatBytes(totalBytes)} · ${plural(hits, 'hit')}`,
+        };
+      }
+      return {
+        rowCls: ' is-working',
+        pillCls: 'badge badge-ok',
+        text: `Working · ${plural(hits, 'hit')}`,
+      };
+    }
+    if (isHS) {
+      return {
+        rowCls: ' is-handshake',
+        pillCls: 'badge',
+        text: `Handshake Only (${c.handshakes || 0}) · Dropped?`,
+      };
+    }
+    return {
+      rowCls: '',
+      pillCls: 'meta-chip',
+      text: testerIP && testerIP !== 'all' ? 'Not hit by this ISP' : 'Not hit yet',
+    };
+  }
+
+  async function extendDirectLab(s, minutes, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('POST', '/api/directlab/' + encodeURIComponent(s.id) + '/extend', { add_minutes: minutes });
+      await loadDirectLabs(false);
+      setStatus(`Extended Direct Lab on ${s.server_name || s.server_addr} by +${minutes} min (${dlabFormatRemain(res.remaining_sec)}).`);
+    } catch (e) {
+      setStatus(e.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -8550,23 +8781,54 @@
     const cards = dlabSessionsCache.map((entry) => {
       const s = entry.session || {};
       const live = entry.live || null;
-      const cfgs = (live && Array.isArray(live.configs)) ? live.configs.slice() : [];
+      const allCfgs = (live && Array.isArray(live.configs)) ? live.configs.slice() : [];
       const visitors = (live && Array.isArray(live.visitors)) ? live.visitors : [];
+      const testers = dlabBuildTesters(visitors, allCfgs);
+      const labelByIP = new Map(testers.map((t) => [t.ip, t.label || t.ip]));
       const remSec = live && typeof live.remaining_sec === 'number'
         ? live.remaining_sec
         : Math.max(0, Math.round((Date.parse(s.expires_at) - Date.now()) / 1000));
 
+      if (!dlabCardState[s.id]) {
+        dlabCardState[s.id] = { tester: 'all', filter: 'all', view: 'list' };
+      }
+      const ui = dlabCardState[s.id];
+      if (ui.tester !== 'all' && !testers.some((t) => t.ip === ui.tester)) {
+        ui.tester = 'all';
+      }
+
       const statusRank = { working: 0, handshake_only: 1, untested: 2 };
-      cfgs.sort((a, b) => {
+      allCfgs.sort((a, b) => {
+        if (ui.tester !== 'all') {
+          const ha = dlabHitsForTester(a, ui.tester);
+          const hb = dlabHitsForTester(b, ui.tester);
+          if ((ha > 0) !== (hb > 0)) return ha > 0 ? -1 : 1;
+          if (ha !== hb) return hb - ha;
+        }
         const ra = statusRank[a.status] ?? 3;
         const rb = statusRank[b.status] ?? 3;
         if (ra !== rb) return ra - rb;
+        if (Boolean(a.sustained) !== Boolean(b.sustained)) return a.sustained ? -1 : 1;
         return (b.traffic_hits || 0) - (a.traffic_hits || 0);
       });
 
-      const nWork = cfgs.filter((c) => c.status === 'working').length;
-      const nHs = cfgs.filter((c) => c.status === 'handshake_only').length;
-      const nUntested = cfgs.length - nWork - nHs;
+      const nWork = allCfgs.filter((c) => ui.tester !== 'all' ? dlabHitsForTester(c, ui.tester) > 0 : c.status === 'working').length;
+      const nSust = allCfgs.filter((c) => c.sustained).length;
+      const nHs = ui.tester === 'all' ? allCfgs.filter((c) => c.status === 'handshake_only').length : 0;
+      const nUntested = allCfgs.length - nWork - nHs;
+      const hasIPv6 = allCfgs.some((c) => c.category === 'ipv6');
+      const hasSingBox = allCfgs.some((c) => c.deploy_target === 'sing-box');
+
+      const filteredCfgs = allCfgs.filter((c) => {
+        if (ui.filter === 'working') {
+          return ui.tester !== 'all' ? dlabHitsForTester(c, ui.tester) > 0 : c.status === 'working';
+        }
+        if (ui.filter === 'sustained') return Boolean(c.sustained);
+        if (ui.filter === '3x-ui') return c.deploy_target === '3x-ui';
+        if (ui.filter === 'sing-box') return c.deploy_target === 'sing-box';
+        if (ui.filter === 'ipv6') return c.category === 'ipv6';
+        return true;
+      });
 
       const guestURL = s.guest_url || s.panel_guest_url || '';
       const subURL = s.sub_url || s.panel_sub_url || '';
@@ -8575,6 +8837,7 @@
 
       const metaBadges = [
         h('span', { class: 'badge badge-accent' }, s.server_addr || 'Server'),
+        live && live.server_ipv6 ? h('span', { class: 'badge' }, `IPv6 ${live.server_ipv6}`) : null,
         live && live.xray_version ? h('span', { class: 'badge' }, `Xray ${live.xray_version}`) : null,
         live && live.singbox_version ? h('span', { class: 'badge' }, `sing-box ${live.singbox_version}`) : null,
         live && live.https_port ? h('span', { class: 'badge' }, `HTTPS :${live.https_port}`) : null,
@@ -8612,13 +8875,13 @@
       const shareBox = h('div', { class: 'dlab-share-grid' },
         h('div', { class: 'dlab-share-links' },
           h('div', null,
-            h('strong', null, 'Zero-Login Guest Test Link (send to tester in another city — no panel login needed)'),
+            h('strong', null, 'Zero-Login Guest Test Link (send to tester in another city — includes 5 MB anti-throttling check)'),
             h('div', { class: 'dlab-link-row' },
               guestInput,
               h('button', { type: 'button', class: 'primary', onclick: (ev) => copyTextWithButton(guestURL, ev.currentTarget, 'Copy Guest Link') }, 'Copy Guest Link'),
               guestURL ? h('a', { class: 'dlab-open-btn', href: guestURL, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : null)),
           h('div', null,
-            h('strong', null, 'All-in-One Subscription URL — includes Fragment, Dual-Path, mKCP, Hysteria2, TUIC & AnyTLS (use Hiddify/Streisand/V2Box/v2rayN for TUIC/AnyTLS)'),
+            h('strong', null, 'All-in-One Subscription URL — includes Fragment, Dual-Path, mKCP, Hysteria2, TUIC, AnyTLS & IPv6'),
             h('div', { class: 'dlab-link-row' },
               subInput,
               h('button', { type: 'button', onclick: (ev) => copyTextWithButton(subURL, ev.currentTarget, 'Copy Sub Link') }, 'Copy Sub Link'))),
@@ -8631,40 +8894,128 @@
               h('span', { class: 'dlab-qr-cap' }, 'Scan in v2rayNG / Hiddify'))
           : null);
 
-      const visitorStrip = visitors.length
+      const visitorStrip = testers.length
         ? h('div', { class: 'dlab-visitors' },
-            h('span', { class: 'small muted' }, 'Testers seen:'),
-            visitors.map((v) => h('span', { class: 'badge badge-accent' },
-              `${v.label ? v.label + ' · ' : ''}${v.ip}${v.sub_fetches ? ` (${v.sub_fetches} sub)` : ''}`)))
+            h('span', { class: 'small muted' }, 'Testers / ISPs seen:'),
+            testers.map((t) => h('button', {
+              type: 'button',
+              class: 'dlab-chip-btn' + (ui.tester === t.ip ? ' is-active' : ''),
+              title: 'Click to filter results for this tester / ISP',
+              onclick: () => {
+                ui.tester = ui.tester === t.ip ? 'all' : t.ip;
+                renderDirectLabs(dlabSessionsCache);
+              },
+            }, `${dlabTesterDisplay(t)}${t.subFetches ? ` · ${t.subFetches} sub` : ''}`)))
         : h('p', { class: 'small muted' }, 'No tester has opened the Guest Link or fetched the subscription yet. Results update automatically every 10 seconds.');
 
-      const cfgRows = cfgs.map((c) => {
-        const cls = c.status === 'working' ? ' is-working' : (c.status === 'handshake_only' ? ' is-handshake' : '');
-        const pillCls = c.status === 'working' ? 'badge badge-ok' : (c.status === 'handshake_only' ? 'badge' : 'meta-chip');
-        const pillTxt = c.status === 'working'
-          ? `Working · ${plural(c.traffic_hits || 0, 'hit')}`
-          : (c.status === 'handshake_only'
-            ? `Handshake Only (${c.handshakes || 0}) · Dropped?`
-            : 'Not hit yet');
-        const ipNote = (c.unique_ips && c.unique_ips.length)
-          ? h('span', { class: 'meta-chip mono', title: 'Client IPs that passed traffic' }, c.unique_ips.slice(0, 3).join(', '))
-          : null;
-        const isUDPPort = c.category === 'udp-mkcp' || c.protocol === 'hysteria2' || c.protocol === 'tuic';
-        const copyCfgLabel = 'Copy URI';
-        const copyRecLabel = c.category === 'nextgen' ? 'Copy Standalone Info' : 'Copy 3X-UI Recipe';
-        return h('div', { class: 'dlab-cfg-row' + cls },
-          h('div', { class: 'dlab-cfg-main' },
-            h('div', { class: 'dlab-cfg-top' },
-              h('span', { class: pillCls }, pillTxt),
-              h('strong', null, c.name),
-              h('span', { class: 'meta-chip' }, dlabCategoryLabel(c.category)),
-              h('span', { class: 'meta-chip mono' }, isUDPPort ? `UDP :${c.port}` : `:${c.port}`),
-              ipNote),
-            h('div', { class: 'dlab-cfg-recipe' }, c.recipe)),
-          h('div', { class: 'dlab-cfg-actions' },
-            h('button', { type: 'button', onclick: (ev) => copyTextWithButton(c.uri, ev.currentTarget, copyCfgLabel) }, copyCfgLabel),
-            h('button', { type: 'button', onclick: (ev) => copyTextWithButton(c.recipe, ev.currentTarget, copyRecLabel) }, copyRecLabel)));
-      });
+      // Filter & View bar (Per-ISP selector + filter chips + List/Matrix toggle)
+      const testerSel = h('select', {
+        'aria-label': 'Filter by tester or ISP',
+        onchange: (ev) => {
+          ui.tester = ev.currentTarget.value || 'all';
+          renderDirectLabs(dlabSessionsCache);
+        },
+      }, [
+        h('option', { value: 'all', selected: ui.tester === 'all' }, `All Testers / ISPs (${testers.length})`),
+        ...testers.map((t) => h('option', { value: t.ip, selected: ui.tester === t.ip }, dlabTesterDisplay(t))),
+      ]);
+
+      const chipDefs = [
+        ['all', `All (${allCfgs.length})`],
+        ['working', `Working (${nWork})`],
+        ['sustained', `Sustained (${nSust})`],
+        ['3x-ui', '3X-UI Ready'],
+      ];
+      if (hasSingBox) chipDefs.push(['sing-box', 'sing-box Only']);
+      if (hasIPv6) chipDefs.push(['ipv6', 'IPv6']);
+
+      const filterBar = h('div', { class: 'dlab-filter-bar' },
+        h('div', { class: 'dlab-filter-group' },
+          testers.length ? testerSel : null,
+          chipDefs.map(([key, lbl]) => h('button', {
+            type: 'button',
+            class: 'dlab-chip-btn' + (ui.filter === key ? ' is-active' : ''),
+            onclick: () => {
+              ui.filter = key;
+              renderDirectLabs(dlabSessionsCache);
+            },
+          }, lbl))),
+        h('div', { class: 'dlab-filter-group' },
+          h('button', {
+            type: 'button',
+            class: 'dlab-chip-btn' + (ui.view === 'list' ? ' is-active' : ''),
+            onclick: () => {
+              ui.view = 'list';
+              renderDirectLabs(dlabSessionsCache);
+            },
+          }, 'Cards'),
+          h('button', {
+            type: 'button',
+            class: 'dlab-chip-btn' + (ui.view === 'matrix' ? ' is-active' : ''),
+            disabled: testers.length === 0,
+            title: testers.length ? 'Compare all configs side-by-side per ISP / tester' : 'Available once at least 1 tester hits the lab',
+            onclick: () => {
+              ui.view = 'matrix';
+              renderDirectLabs(dlabSessionsCache);
+            },
+          }, 'ISP Matrix')));
+
+      let bodyContent;
+      if (ui.view === 'matrix' && testers.length > 0) {
+        bodyContent = h('div', { class: 'dlab-matrix-wrap' },
+          h('table', { class: 'dlab-matrix' },
+            h('thead', null,
+              h('tr', null,
+                h('th', null, 'Config'),
+                h('th', null, 'Type'),
+                h('th', null, 'Traffic'),
+                ...testers.map((t) => h('th', { class: 'is-col-center', title: t.ip }, dlabTesterShort(t))),
+                h('th', null, 'Deploy'))),
+            h('tbody', null,
+              filteredCfgs.map((c) => {
+                const totB = (Number(c.bytes_up) || 0) + (Number(c.bytes_down) || 0);
+                const bwCell = c.sustained
+                  ? h('span', { class: 'badge badge-ok' }, `Sustained · ${dlabFormatBytes(totB)}`)
+                  : (totB > 0 ? h('span', { class: 'meta-chip' }, dlabFormatBytes(totB)) : h('span', { class: 'muted' }, '—'));
+                return h('tr', null,
+                  h('td', null, h('strong', null, c.name)),
+                  h('td', null, h('span', { class: 'meta-chip' }, dlabCategoryLabel(c.category))),
+                  h('td', null, bwCell),
+                  ...testers.map((t) => {
+                    const cnt = dlabHitsForTester(c, t.ip);
+                    return cnt > 0
+                      ? h('td', { class: 'is-cell-ok' }, `✓ ${cnt}`)
+                      : h('td', { class: 'is-cell-none' }, '—');
+                  }),
+                  h('td', null,
+                    h('div', { class: 'dlab-cfg-actions' },
+                      dlabConfigActionButtons(c, { includeURI: false, serverID: s.server_id, serverName: s.server_name, serverAddr: s.server_addr }))));
+              }))));
+      } else {
+        const cfgRows = filteredCfgs.map((c) => {
+          const stInfo = dlabConfigStatusPill(c, ui.tester);
+          const ips = Object.keys(c.hits_by_ip || {}).length ? Object.keys(c.hits_by_ip) : (c.unique_ips || []);
+          const ipLabels = ips.slice(0, 3).map((ip) => labelByIP.get(ip) || ip);
+          const ipNote = ipLabels.length
+            ? h('span', { class: 'meta-chip', title: ips.join(', ') }, ipLabels.join(', '))
+            : null;
+          const isUDPPort = c.category === 'udp-mkcp' || c.protocol === 'hysteria2' || c.protocol === 'tuic';
+          return h('div', { class: 'dlab-cfg-row' + stInfo.rowCls },
+            h('div', { class: 'dlab-cfg-main' },
+              h('div', { class: 'dlab-cfg-top' },
+                h('span', { class: stInfo.pillCls }, stInfo.text),
+                h('strong', null, c.name),
+                h('span', { class: 'meta-chip' }, dlabCategoryLabel(c.category)),
+                h('span', { class: 'meta-chip mono' }, isUDPPort ? `UDP :${c.port}` : `:${c.port}`),
+                ipNote),
+              h('div', { class: 'dlab-cfg-recipe' }, c.recipe)),
+            h('div', { class: 'dlab-cfg-actions' },
+              dlabConfigActionButtons(c, { includeURI: true, serverID: s.server_id, serverName: s.server_name, serverAddr: s.server_addr })));
+        });
+        bodyContent = cfgRows.length
+          ? h('div', { class: 'dlab-cfg-list' }, cfgRows)
+          : h('p', { class: 'small muted' }, 'No configs match the active filter.');
+      }
 
       const errNote = entry.error
         ? h('p', { class: 'problem' }, `Status warning: ${entry.error}`)
@@ -8678,6 +9029,28 @@
           h('div', { class: 'actions' },
             h('button', {
               type: 'button',
+              title: 'Extend timer by 30 minutes',
+              onclick: (ev) => extendDirectLab(s, 30, ev.currentTarget),
+            }, '+30m'),
+            h('button', {
+              type: 'button',
+              title: 'Extend timer by 1 hour',
+              onclick: (ev) => extendDirectLab(s, 60, ev.currentTarget),
+            }, '+1h'),
+            h('button', {
+              type: 'button',
+              onclick: (ev) => {
+                const md = dlabBuildMarkdownSummary({
+                  serverName: s.server_name,
+                  serverAddr: s.server_addr,
+                  serverIPv6: live && live.server_ipv6,
+                  timeLabel: s.started_at,
+                }, allCfgs, visitors);
+                copyTextWithButton(md, ev.currentTarget, 'Copy Summary');
+              },
+            }, 'Copy Summary'),
+            h('button', {
+              type: 'button',
               class: 'danger-text',
               onclick: () => confirmStopDirectLab(s),
             }, 'Stop & Wipe All'))),
@@ -8686,10 +9059,104 @@
         visitorStrip,
         h('div', { class: 'dlab-score-summary' },
           h('span', { class: 'badge badge-ok' }, `${nWork} Working`),
-          h('span', { class: 'badge' }, `${nHs} Handshake Only`),
+          h('span', { class: 'badge badge-ok' }, `${nSust} Sustained (>512 KB)`),
+          ui.tester === 'all' ? h('span', { class: 'badge' }, `${nHs} Handshake Only`) : null,
           h('span', { class: 'meta-chip' }, `${nUntested} Untested`),
-          h('span', { class: 'small muted' }, `(${cfgs.length} total test configs)`)),
-        h('div', { class: 'dlab-cfg-list' }, cfgRows));
+          h('span', { class: 'small muted' }, `(${allCfgs.length} total test configs)`)),
+        filterBar,
+        bodyContent);
+    });
+
+    keepFocus(() => list.replaceChildren(...cards));
+  }
+
+  function renderDirectLabHistory(history) {
+    dlabHistoryCache = Array.isArray(history) ? history : [];
+    const wrap = $('dlab-history-wrap');
+    const list = $('dlab-history-list');
+    const cnt = $('dlab-history-count');
+    if (!wrap || !list) return;
+    if (cnt) cnt.textContent = String(dlabHistoryCache.length);
+    if (!dlabHistoryCache.length) {
+      wrap.hidden = true;
+      list.replaceChildren();
+      return;
+    }
+    wrap.hidden = false;
+
+    const cards = dlabHistoryCache.map((rep) => {
+      const cfgs = (rep.configs || []).slice().sort((a, b) => {
+        const aw = a.status === 'working' ? 0 : 1;
+        const bw = b.status === 'working' ? 0 : 1;
+        if (aw !== bw) return aw - bw;
+        if (Boolean(a.sustained) !== Boolean(b.sustained)) return a.sustained ? -1 : 1;
+        return (b.traffic_hits || 0) - (a.traffic_hits || 0);
+      });
+      const testers = dlabBuildTesters(rep.visitors || [], cfgs);
+      const labelByIP = new Map(testers.map((t) => [t.ip, t.label || t.ip]));
+      const ended = rep.ended_at ? new Date(rep.ended_at).toLocaleString() : '';
+      const workingCfgs = cfgs.filter((c) => c.status === 'working');
+      const rows = (workingCfgs.length ? workingCfgs : cfgs.slice(0, 8)).map((c) => {
+        const stInfo = dlabConfigStatusPill(c, 'all');
+        const ips = Object.keys(c.hits_by_ip || {}).length ? Object.keys(c.hits_by_ip) : (c.unique_ips || []);
+        const ipLabels = ips.slice(0, 3).map((ip) => labelByIP.get(ip) || ip);
+        return h('div', { class: 'dlab-cfg-row' + stInfo.rowCls },
+          h('div', { class: 'dlab-cfg-main' },
+            h('div', { class: 'dlab-cfg-top' },
+              h('span', { class: stInfo.pillCls }, stInfo.text),
+              h('strong', null, c.name),
+              h('span', { class: 'meta-chip' }, dlabCategoryLabel(c.category)),
+              h('span', { class: 'meta-chip mono' }, `:${c.port}`),
+              ipLabels.length ? h('span', { class: 'meta-chip' }, ipLabels.join(', ')) : null),
+            h('div', { class: 'dlab-cfg-recipe' }, c.recipe)),
+          h('div', { class: 'dlab-cfg-actions' },
+            dlabConfigActionButtons(c, { includeURI: false, serverID: rep.server_id, serverName: rep.server_name, serverAddr: rep.server_addr })));
+      });
+
+      return h('details', { class: 'card dlab-hist-card' },
+        h('summary', null,
+          h('div', null,
+            h('strong', null, `${rep.server_name || rep.server_addr} `),
+            h('span', { class: 'small muted' }, `${rep.server_addr || ''} · ${ended}`),
+            h('div', { class: 'badges' },
+              h('span', { class: rep.working_count > 0 ? 'badge badge-ok' : 'meta-chip' }, `${rep.working_count || 0}/${rep.total_configs || cfgs.length} Working`),
+              rep.sustained_count > 0 ? h('span', { class: 'badge badge-ok' }, `${rep.sustained_count} Sustained`) : null,
+              h('span', { class: 'meta-chip' }, rep.end_reason || 'finished'),
+              testers.slice(0, 4).map((t) => h('span', { class: 'badge badge-accent' }, dlabTesterShort(t))))),
+          h('div', { class: 'actions' },
+            h('button', {
+              type: 'button',
+              onclick: (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const md = dlabBuildMarkdownSummary({
+                  serverName: rep.server_name,
+                  serverAddr: rep.server_addr,
+                  serverIPv6: rep.server_ipv6,
+                  timeLabel: ended,
+                }, cfgs, rep.visitors || []);
+                copyTextWithButton(md, ev.currentTarget, 'Copy Report');
+              },
+            }, 'Copy Report'),
+            h('button', {
+              type: 'button',
+              class: 'danger-text',
+              onclick: async (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                try {
+                  await api('DELETE', '/api/directlab/history/' + encodeURIComponent(rep.id));
+                  await loadDirectLabs(false);
+                } catch (e) {
+                  setStatus(e.message, true);
+                }
+              },
+            }, 'Delete'))),
+        h('div', { class: 'dlab-hist-body' },
+          workingCfgs.length
+            ? h('div', { class: 'small muted' }, `Showing ${workingCfgs.length} working config(s) archived from this run (use Copy Report for full Markdown summary).`)
+            : h('div', { class: 'small muted' }, 'No configs received verified traffic hits during this run.'),
+          h('div', { class: 'dlab-cfg-list' }, rows)));
     });
 
     keepFocus(() => list.replaceChildren(...cards));
@@ -8700,6 +9167,7 @@
       const data = await api('GET', '/api/directlab');
       if ($('dlab-error')) $('dlab-error').textContent = '';
       renderDirectLabs(data.labs || []);
+      renderDirectLabHistory(data.history || []);
     } catch (e) {
       if (!bg && $('dlab-error')) $('dlab-error').textContent = e.message;
     }
@@ -8710,13 +9178,13 @@
     const cfMsg = cfCnt ? ` and delete ${plural(cfCnt, 'temporary Cloudflare DNS record')}` : '';
     openConfirm(
       `Stop & wipe Direct Lab on ${s.server_name || s.server_addr}?`,
-      `This stops the isolated temporary Xray instance, closes temporary lab ports, wipes all ephemeral SSL certificates/keys from the server${cfMsg}, and invalidates the Guest Test Link immediately.`,
+      `This archives a snapshot of the results into Past Lab Reports, stops the isolated temporary Xray/sing-box instance, closes temporary lab ports, wipes all ephemeral SSL certificates/keys from the server${cfMsg}, and invalidates the Guest Test Link immediately.`,
       'Stop & Wipe All',
       async () => {
         const res = await api('POST', '/api/directlab/' + encodeURIComponent(s.id) + '/stop');
         await loadDirectLabs(false);
         const delNote = res.deleted_dns ? ` Deleted ${plural(res.deleted_dns, 'temporary Cloudflare DNS record')}.` : '';
-        setStatus(`Direct Lab stopped and ephemeral SSL certificates wiped.${delNote}`);
+        setStatus(`Direct Lab stopped, report archived, and ephemeral SSL certificates wiped.${delNote}`);
       },
     );
   }
@@ -8758,7 +9226,7 @@
     const srvID = $('dlab-server') ? $('dlab-server').value : '';
     if (!box || !srvID) return;
     box.className = 'dlab-probe-box muted small';
-    box.textContent = 'Inspecting server for Xray-core and free HTTPS ports…';
+    box.textContent = 'Inspecting server for Xray-core, IPv6, and free HTTPS ports…';
     try {
       const info = await api('POST', '/api/directlab/probe', { server_id: srvID });
       const xrNote = info.xray_found
@@ -8767,11 +9235,26 @@
       const sbNote = info.singbox_found
         ? `sing-box ${info.singbox_version || 'detected'} ready`
         : 'sing-box auto-downloads if Next-Gen checked';
+      const v6Input = $('dlab-inc-ipv6');
+      const v6Note = $('dlab-ipv6-note');
+      if (v6Input) {
+        if (info.ipv6) {
+          v6Input.disabled = false;
+          v6Input.checked = true;
+          if (v6Note) v6Note.textContent = `Detected: ${info.ipv6}`;
+        } else {
+          v6Input.checked = false;
+          v6Input.disabled = true;
+          if (v6Note) v6Note.textContent = '(No public IPv6 detected on this server)';
+        }
+        syncChoiceCards($('dlab-dialog'));
+      }
       box.className = 'dlab-probe-box is-ok small';
+      const v6Banner = info.ipv6 ? ` · IPv6 ${info.ipv6}` : ' · IPv4 only';
       const p443 = info.port_443_free
         ? 'Port 443 is FREE (ideal — Reality + Direct Real TLS + Decoy Website + CF CDN will all share :443!)'
         : `Port 443 is used${info.port_443_owner ? ' by ' + info.port_443_owner : ''} — lab will use free Cloudflare HTTPS port ${(info.free_cf_https && info.free_cf_https[0]) || 8443} safely without touching live services.`;
-      box.textContent = `Ready · ${xrNote} · ${sbNote} · ${p443}`;
+      box.textContent = `Ready · ${xrNote} · ${sbNote}${v6Banner} · ${p443}`;
     } catch (e) {
       box.className = 'dlab-probe-box is-bad small';
       box.textContent = e.message;
@@ -8832,6 +9315,11 @@
     $('dlab-inc-plain').checked = true;
     $('dlab-inc-udp').checked = true;
     $('dlab-inc-nextgen').checked = true;
+    if ($('dlab-inc-ipv6')) {
+      $('dlab-inc-ipv6').checked = false;
+      $('dlab-inc-ipv6').disabled = false;
+    }
+    if ($('dlab-ipv6-note')) $('dlab-ipv6-note').textContent = '';
     $('dlab-reality-snis').value = '';
     $('dlab-clean-cf').value = '';
 
@@ -8844,12 +9332,86 @@
   if ($('dlab-empty-start')) $('dlab-empty-start').addEventListener('click', openStartDirectLabDialog);
   if ($('dlab-refresh')) $('dlab-refresh').addEventListener('click', () => loadDirectLabs(false));
   if ($('dlab-cancel')) $('dlab-cancel').addEventListener('click', () => $('dlab-dialog').close());
+  if ($('dlab-push-cancel')) $('dlab-push-cancel').addEventListener('click', () => $('dlab-push-dialog').close());
+  if ($('dlab-history-clear')) {
+    $('dlab-history-clear').addEventListener('click', () => {
+      openConfirm(
+        'Clear all archived Direct Lab reports?',
+        'This deletes all saved past lab snapshots from the panel. Active labs are not affected.',
+        'Clear History',
+        async () => {
+          await api('DELETE', '/api/directlab/history');
+          await loadDirectLabs(false);
+          setStatus('Cleared Direct Lab history.');
+        },
+      );
+    });
+  }
   if ($('dlab-server')) $('dlab-server').addEventListener('change', probeSelectedDlabServer);
-  for (const id of ['dlab-inc-reality', 'dlab-inc-direct', 'dlab-inc-cdn', 'dlab-inc-plain', 'dlab-inc-udp', 'dlab-inc-fragment', 'dlab-inc-nextgen', 'dlab-cf-zone']) {
+  for (const id of ['dlab-inc-reality', 'dlab-inc-direct', 'dlab-inc-cdn', 'dlab-inc-plain', 'dlab-inc-udp', 'dlab-inc-fragment', 'dlab-inc-nextgen', 'dlab-inc-ipv6', 'dlab-cf-zone']) {
     if ($(id)) $(id).addEventListener('change', syncDlabDomainInputs);
   }
   for (const id of ['dlab-direct-sub', 'dlab-cdn-sub']) {
     if ($(id)) $(id).addEventListener('input', syncDlabDomainInputs);
+  }
+
+  if ($('dlab-push-form')) {
+    $('dlab-push-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const err = $('dlab-push-error');
+      err.textContent = '';
+      if (!dlabPushContext || !dlabPushContext.cfg) {
+        err.textContent = 'No config selected.';
+        return;
+      }
+      const panelURL = $('dlab-push-url').value.trim();
+      const username = $('dlab-push-user').value.trim();
+      const password = $('dlab-push-pass').value;
+      const twoFA = $('dlab-push-2fa').value.trim();
+      const remark = $('dlab-push-remark').value.trim();
+      const port = Number($('dlab-push-port').value || 0);
+      const certPath = $('dlab-push-tls-wrap') && !$('dlab-push-tls-wrap').hidden ? $('dlab-push-cert').value.trim() : '';
+      const keyPath = $('dlab-push-tls-wrap') && !$('dlab-push-tls-wrap').hidden ? $('dlab-push-key').value.trim() : '';
+      const serverID = $('dlab-push-route').value || 'direct';
+
+      if (!panelURL || !username || !password) {
+        err.textContent = 'Enter your 3X-UI panel URL, username, and password.';
+        return;
+      }
+      if (!port || port < 1 || port > 65535) {
+        err.textContent = 'Enter a valid inbound port between 1 and 65535.';
+        return;
+      }
+
+      const btn = $('dlab-push-submit');
+      btn.disabled = true;
+      btn.classList.add('is-loading');
+      try {
+        const res = await api('POST', '/api/directlab/push-3xui', {
+          server_id: serverID,
+          panel_url: panelURL,
+          username,
+          password,
+          two_factor_code: twoFA,
+          allow_insecure: Boolean($('dlab-push-insecure').checked),
+          inbound_json: dlabPushContext.cfg.deploy_json,
+          remark,
+          port,
+          cert_path: certPath,
+          key_path: keyPath,
+          fresh_creds: Boolean($('dlab-push-fresh').checked),
+        });
+        $('dlab-push-pass').value = '';
+        $('dlab-push-2fa').value = '';
+        $('dlab-push-dialog').close();
+        setStatus(`Created inbound "${res.remark || remark}" on port ${res.port || port} in 3X-UI${res.inbound_id ? ` (ID #${res.inbound_id})` : ''}!`);
+      } catch (e) {
+        err.textContent = e.message;
+      } finally {
+        btn.classList.remove('is-loading');
+        btn.disabled = false;
+      }
+    });
   }
 
   if ($('dlab-form')) {
@@ -8869,6 +9431,7 @@
       const incUDP = $('dlab-inc-udp').checked;
       const incFragment = $('dlab-inc-fragment').checked;
       const incNextGen = $('dlab-inc-nextgen').checked;
+      const incIPv6 = Boolean($('dlab-inc-ipv6') && $('dlab-inc-ipv6').checked && !$('dlab-inc-ipv6').disabled);
       const realitySNIs = ($('dlab-reality-snis').value || '')
         .split(/[\s,;]+/)
         .map((s) => s.trim())
@@ -8913,6 +9476,7 @@
           include_udp: incUDP,
           include_fragment: incFragment,
           include_nextgen: incNextGen,
+          include_ipv6: incIPv6,
           reality_snis: incReality ? realitySNIs : [],
         });
         $('dlab-dialog').close();

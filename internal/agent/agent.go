@@ -1476,6 +1476,58 @@ func newAgentHandler(token, confDir string, allowUpdates func() bool) *http.Serv
 		writeJSONReply(w, http.StatusOK, map[string]any{"ok": true, "stopped": stopped})
 	})
 
+	// POST /api/directlab/extend: extend the active lab's self-destruct timer.
+	mux.HandleFunc("/api/directlab/extend", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAgentAuth(r, token) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			SessionID  string `json:"session_id"`
+			AddSeconds int    `json:"add_seconds"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+			writeJSONReply(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid extend request"})
+			return
+		}
+		st, err := ExtendDirectLab(req.SessionID, req.AddSeconds)
+		if err != nil {
+			writeJSONReply(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSONReply(w, http.StatusOK, st)
+	})
+
+	// POST /api/directlab/push-3xui: one-time API push of a winning inbound JSON
+	// into a 3X-UI panel (credentials are strictly in-memory and never saved).
+	mux.HandleFunc("/api/directlab/push-3xui", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		if !checkAgentAuth(r, token) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		var req Push3XUIRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 128*1024)).Decode(&req); err != nil {
+			writeJSONReply(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid 3X-UI push request"})
+			return
+		}
+		pctx, pcancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer pcancel()
+		res, err := PushInboundTo3XUI(pctx, req)
+		if err != nil {
+			writeJSONReply(w, http.StatusUnprocessableEntity, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSONReply(w, http.StatusOK, res)
+	})
+
 	// GET /api/directlab/sub: fetch base64 subscription payload for panel fallback guest portal.
 	mux.HandleFunc("/api/directlab/sub", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

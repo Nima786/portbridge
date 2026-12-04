@@ -124,7 +124,11 @@ func (p *Panel) routes() http.Handler {
 	mux.HandleFunc("GET /api/directlab", p.withAuth(p.handleListDirectLabs))
 	mux.HandleFunc("POST /api/directlab/probe", p.withAuth(p.handleProbeDirectLab))
 	mux.HandleFunc("POST /api/directlab/start", p.withAuth(p.handleStartDirectLab))
+	mux.HandleFunc("POST /api/directlab/{id}/extend", p.withAuth(p.handleExtendDirectLab))
 	mux.HandleFunc("POST /api/directlab/{id}/stop", p.withAuth(p.handleStopDirectLab))
+	mux.HandleFunc("DELETE /api/directlab/history", p.withAuth(p.handleClearDirectLabHistory))
+	mux.HandleFunc("DELETE /api/directlab/history/{id}", p.withAuth(p.handleDeleteDirectLabHistory))
+	mux.HandleFunc("POST /api/directlab/push-3xui", p.withAuth(p.handlePushDirectLab3XUI))
 
 	uiHandler := secureHeaders(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

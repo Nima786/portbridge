@@ -518,7 +518,54 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 		t.Fatalf("wrong guest token expected 404, got %d", respWrong.StatusCode)
 	}
 
-	// 4. Stop & Wipe Lab: remote agent stops/wipes certs AND both temp CF A records are deleted!
+	// Verify 5 MiB anti-throttling check endpoint works via guest link.
+	respSpeed, err := anonClient.Get(ts.URL + "/lab/" + guestToken + "/speedtest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	speedBytes, _ := io.ReadAll(respSpeed.Body)
+	respSpeed.Body.Close()
+	if respSpeed.StatusCode != http.StatusOK || len(speedBytes) != 5*1024*1024 {
+		t.Fatalf("guest /speedtest failed: HTTP %d, %d bytes", respSpeed.StatusCode, len(speedBytes))
+	}
+
+	// Verify POST /api/directlab/{id}/extend extends TTL cleanly.
+	code, extResp, _ := b.do(http.MethodPost, "/api/directlab/"+sessID+"/extend", map[string]any{"add_minutes": 30}, nil)
+	if code != http.StatusOK || extResp["ok"] != true {
+		t.Fatalf("extend lab failed: %d %+v", code, extResp)
+	}
+
+	// Verify one-time Push to 3X-UI endpoint works against a mock 3X-UI API.
+	mock3XUI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login":
+			http.SetCookie(w, &http.Cookie{Name: "3x-ui", Value: "tok", Path: "/"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case "/panel/api/inbounds/add":
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": map[string]any{"id": 7, "remark": "LabWinner", "port": 9443}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mock3XUI.Close()
+	code, pushResp, _ := b.do(http.MethodPost, "/api/directlab/push-3xui", map[string]any{
+		"server_id":      "direct",
+		"panel_url":      mock3XUI.URL,
+		"username":       "admin",
+		"password":       "pw",
+		"allow_insecure": true,
+		"inbound_json":   `{"remark":"r","port":2053,"protocol":"vless","settings":"{\"clients\":[{\"id\":\"11111111-1111-1111-1111-111111111111\"}],\"decryption\":\"none\"}","streamSettings":"{\"network\":\"tcp\",\"security\":\"none\"}"}`,
+		"remark":         "LabWinner",
+		"port":           9443,
+		"fresh_creds":    true,
+	}, nil)
+	if code != http.StatusOK || pushResp["inbound_id"] != float64(7) {
+		t.Fatalf("POST /api/directlab/push-3xui failed: %d %+v", code, pushResp)
+	}
+
+	// 4. Stop & Wipe Lab: archives final report into DirectLabHistory, stops/wipes
+	// remote certs, AND deletes both temp CF A records!
 	code, stopResp, _ := b.do(http.MethodPost, "/api/directlab/"+sessID+"/stop", nil, nil)
 	if code != http.StatusOK || stopResp["deleted_dns"] != float64(2) {
 		t.Fatalf("stop lab failed: %d %+v", code, stopResp)
@@ -531,6 +578,19 @@ func TestDirectLabEndToEndCloudflareDNS01AndAutoCleanup(t *testing.T) {
 	}
 	if len(p.store.get().DirectLabs) != 0 {
 		t.Fatalf("expected 0 persisted DirectLabs after stop")
+	}
+	// Verify saved DirectLabHistory contains the archived report and can be deleted cleanly.
+	code, listAfter, _ := b.do(http.MethodGet, "/api/directlab", nil, nil)
+	hist, _ := listAfter["history"].([]any)
+	if code != http.StatusOK || len(hist) != 1 {
+		t.Fatalf("expected 1 archived DirectLabReport after stop, got code=%d history=%d", code, len(hist))
+	}
+	code, _, _ = b.do(http.MethodDelete, "/api/directlab/history/"+sessID, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("DELETE /api/directlab/history/%s failed: %d", sessID, code)
+	}
+	if len(p.store.get().DirectLabHistory) != 0 {
+		t.Fatalf("expected DirectLabHistory empty after delete")
 	}
 	code, meAfter, _ := b.do(http.MethodGet, "/api/me", nil, nil)
 	if code != http.StatusOK || meAfter["directlab_count"] != float64(0) {

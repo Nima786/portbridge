@@ -520,3 +520,198 @@ func TestLabProxyProtoListenerAndSNIForward(t *testing.T) {
 		t.Fatalf("timed out waiting for onPeer callback")
 	}
 }
+
+func TestDirectLabPerIPStatsExtendIPv6AndDeployJSON(t *testing.T) {
+	restoreXR := SetLabXrayStartForTest(func(_ context.Context, _, _ string) (*exec.Cmd, error) {
+		return nil, nil
+	})
+	defer restoreXR()
+	restoreSB := SetLabSingBoxStartForTest(func(_ context.Context, _, _ string) (*exec.Cmd, error) {
+		return nil, nil
+	})
+	defer restoreSB()
+	defer StopDirectLab()
+
+	st, err := StartDirectLab(DirectLabStartRequest{
+		SessionID:       "lab_v6stats",
+		GuestToken:      "tok_v6stats_123456",
+		ServerAddr:      "198.51.100.10",
+		ServerIPv6:      "2001:db8::42",
+		DirectDomain:    "dl-v6.example.com",
+		CDNDomain:       "cf-v6.example.com",
+		TTLSeconds:      1800,
+		IncludeReality:  true,
+		IncludeDirect:   true,
+		IncludeCDN:      true,
+		IncludePlain:    true,
+		IncludeUDP:      true,
+		IncludeFragment: true,
+		IncludeNextGen:  true,
+		IncludeIPv6:     true,
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("StartDirectLab: %v", err)
+	}
+	if st.ServerIPv6 != "2001:db8::42" {
+		t.Fatalf("expected ServerIPv6=2001:db8::42, got %q", st.ServerIPv6)
+	}
+
+	// Verify ONLY the 4 focused IPv6 configs were added, and every config has valid DeployJSON.
+	ipv6IDs := map[string]bool{}
+	for _, c := range st.Configs {
+		if c.Category == "ipv6" {
+			ipv6IDs[c.ID] = true
+			if !strings.Contains(c.URI, "[2001:db8::42]") {
+				t.Fatalf("IPv6 config %s URI missing bracketed IPv6: %s", c.ID, c.URI)
+			}
+		}
+		if c.DeployTarget != "3x-ui" && c.DeployTarget != "sing-box" {
+			t.Fatalf("config %s missing valid DeployTarget: %q", c.ID, c.DeployTarget)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(c.DeployJSON), &parsed); err != nil {
+			t.Fatalf("config %s invalid DeployJSON: %v", c.ID, err)
+		}
+		if c.DeployTarget == "3x-ui" && strings.Contains(c.DeployJSON, "acceptProxyProtocol") {
+			t.Fatalf("config %s 3X-UI DeployJSON leaked internal acceptProxyProtocol", c.ID)
+		}
+	}
+	for _, want := range []string{"c35-ipv6-reality-vision", "c36-ipv6-reality-xhttp", "c37-ipv6-direct-xhttp", "c38-ipv6-hy2"} {
+		if !ipv6IDs[want] {
+			t.Fatalf("missing expected focused IPv6 config %s (got %v)", want, ipv6IDs)
+		}
+	}
+	if len(ipv6IDs) != 4 {
+		t.Fatalf("expected exactly 4 focused IPv6 configs, got %d (%v)", len(ipv6IDs), ipv6IDs)
+	}
+
+	// Simulate multi-ISP hits in Xray access.log and singbox.log -> verify HitsByIP per IP.
+	directLabMu.Lock()
+	inst := activeLab
+	directLabMu.Unlock()
+	if inst == nil {
+		t.Fatalf("expected activeLab")
+	}
+	xrayLines := strings.Join([]string{
+		"2026/12/05 00:10:01 from 5.120.1.1:50001 accepted tcp:1.1.1.1:443 [c01-reality-tcp -> direct] email: c01-reality-tcp",
+		"2026/12/05 00:10:02 from 5.120.1.1:50002 accepted tcp:1.1.1.1:443 [c01-reality-tcp -> direct] email: c01-reality-tcp",
+		"2026/12/05 00:10:03 from 188.208.2.2:50003 accepted tcp:1.1.1.1:443 [c01-reality-tcp -> direct] email: c01-reality-tcp",
+	}, "\n") + "\n"
+	if err := os.WriteFile(inst.accessLog, []byte(xrayLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sbLines := strings.Join([]string{
+		"+0000 2026-12-05 00:10:05 INFO [101 0ms] inbound/hysteria2[c31-hy2-std]: inbound connection from 5.120.1.1:43210",
+		"+0000 2026-12-05 00:10:05 INFO [101 0ms] inbound/hysteria2[c31-hy2-std]: [c31-hy2-std] inbound connection to 1.1.1.1:443",
+		"+0000 2026-12-05 00:10:06 INFO [102 0ms] inbound/hysteria2[c31-hy2-std]: inbound connection from [2001:db8::99]:43211",
+		"+0000 2026-12-05 00:10:06 INFO [102 0ms] inbound/hysteria2[c31-hy2-std]: [c38-ipv6-hy2] inbound connection to 1.1.1.1:443",
+	}, "\n") + "\n"
+	if err := os.WriteFile(inst.singboxLog, []byte(sbLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := GetDirectLabStatus()
+	byID := map[string]DirectLabConfigItem{}
+	for _, c := range snap.Configs {
+		byID[c.ID] = c
+	}
+	if byID["c01-reality-tcp"].HitsByIP["5.120.1.1"] != 2 || byID["c01-reality-tcp"].HitsByIP["188.208.2.2"] != 1 {
+		t.Fatalf("unexpected c01 HitsByIP: %+v", byID["c01-reality-tcp"].HitsByIP)
+	}
+	if byID["c31-hy2-std"].HitsByIP["5.120.1.1"] != 1 || byID["c38-ipv6-hy2"].HitsByIP["2001:db8::99"] != 1 {
+		t.Fatalf("unexpected sing-box HitsByIP: hy2=%+v hy2v6=%+v", byID["c31-hy2-std"].HitsByIP, byID["c38-ipv6-hy2"].HitsByIP)
+	}
+
+	// Verify Xray statsquery JSON parsing (user>>> and inbound>>> fallback).
+	up, dn := parseXrayStatsQueryJSON([]byte(`{
+		"stat": [
+			{"name": "user>>>c01-reality-tcp>>>traffic>>>uplink", "value": "120000"},
+			{"name": "user>>>c01-reality-tcp>>>traffic>>>downlink", "value": "5242880"},
+			{"name": "inbound>>>c19-ss2022>>>traffic>>>downlink", "value": "600000"}
+		]
+	}`))
+	if up["c01-reality-tcp"] != 120000 || dn["c01-reality-tcp"] != 5242880 || dn["c19-ss2022"] != 600000 {
+		t.Fatalf("unexpected statsquery parse: up=%+v dn=%+v", up, dn)
+	}
+
+	// Verify ExtendDirectLab extends RemainingSec without stopping.
+	beforeRem := snap.RemainingSec
+	ext, err := ExtendDirectLab("lab_v6stats", 1800)
+	if err != nil {
+		t.Fatalf("ExtendDirectLab: %v", err)
+	}
+	if !ext.Active || ext.RemainingSec < beforeRem+1700 {
+		t.Fatalf("expected RemainingSec to increase by ~1800s: before=%d after=%d", beforeRem, ext.RemainingSec)
+	}
+
+	// Verify 5 MiB anti-throttling speedtest payload.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/lab/tok_v6stats_123456/speedtest", nil)
+	ServeDirectLabSpeedTest(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.Len() != 5*1024*1024 {
+		t.Fatalf("speedtest response = HTTP %d, %d bytes, want 200 & 5242880", rec.Code, rec.Body.Len())
+	}
+}
+
+func TestPushInboundTo3XUI(t *testing.T) {
+	var gotInbound map[string]any
+	var gotCookie bool
+	mock3XUI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/mypanel/login":
+			_ = r.ParseForm()
+			if r.FormValue("username") != "admin" || r.FormValue("password") != "secret123" || r.FormValue("twoFactorCode") != "123456" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "msg": "bad credentials"})
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "3x-ui", Value: "session_ok", Path: "/"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "msg": "ok"})
+		case "/mypanel/panel/api/inbounds/add":
+			if c, err := r.Cookie("3x-ui"); err == nil && c.Value == "session_ok" {
+				gotCookie = true
+			}
+			_ = json.NewDecoder(r.Body).Decode(&gotInbound)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"msg":     "created",
+				"obj":     map[string]any{"id": 42, "remark": gotInbound["remark"], "port": gotInbound["port"]},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mock3XUI.Close()
+
+	origUUID := labNewUUID()
+	origPriv, origPub, _ := labNewRealityKeyPair()
+	origJSON := build3XUIInboundJSON("01-Reality", 2053, "vless",
+		map[string]any{"clients": []map[string]any{{"id": origUUID, "flow": "xtls-rprx-vision"}}, "decryption": "none"},
+		buildReality3XUIStreamSettings("tcp", "www.samsung.com", "", "", origPriv, origPub, "abcd1234"))
+
+	res, err := PushInboundTo3XUI(context.Background(), Push3XUIRequest{
+		PanelURL:      mock3XUI.URL + "/mypanel",
+		Username:      "admin",
+		Password:      "secret123",
+		TwoFactorCode: "123456",
+		AllowInsecure: true,
+		InboundJSON:   origJSON,
+		Remark:        "Prod-Reality",
+		Port:          8443,
+		FreshCreds:    true,
+	})
+	if err != nil {
+		t.Fatalf("PushInboundTo3XUI: %v", err)
+	}
+	if !res.OK || res.InboundID != 42 || res.Remark != "Prod-Reality" || res.Port != 8443 || !gotCookie {
+		t.Fatalf("unexpected push result: %+v cookie=%v", res, gotCookie)
+	}
+	settingsStr, _ := gotInbound["settings"].(string)
+	streamStr, _ := gotInbound["streamSettings"].(string)
+	if strings.Contains(settingsStr, origUUID) {
+		t.Fatalf("expected FreshCreds=true to rotate client UUID")
+	}
+	if strings.Contains(streamStr, origPriv) || strings.Contains(streamStr, origPub) {
+		t.Fatalf("expected FreshCreds=true to rotate Reality keypair")
+	}
+}

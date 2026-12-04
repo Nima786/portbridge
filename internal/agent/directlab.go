@@ -65,6 +65,7 @@ type DirectLabProbeInfo struct {
 	SingBoxFound   bool   `json:"singbox_found"`
 	SingBoxPath    string `json:"singbox_path,omitempty"`
 	SingBoxVersion string `json:"singbox_version,omitempty"`
+	IPv6           string `json:"ipv6,omitempty"`
 	Port443Free    bool   `json:"port_443_free"`
 	Port443Owner   string `json:"port_443_owner,omitempty"`
 	Port80Free     bool   `json:"port_80_free"`
@@ -78,6 +79,7 @@ type DirectLabStartRequest struct {
 	SessionID       string   `json:"session_id"`
 	GuestToken      string   `json:"guest_token"`
 	ServerAddr      string   `json:"server_addr"`
+	ServerIPv6      string   `json:"server_ipv6,omitempty"`
 	DirectDomain    string   `json:"direct_domain,omitempty"`
 	CDNDomain       string   `json:"cdn_domain,omitempty"`
 	CleanCFIP       string   `json:"clean_cf_ip,omitempty"`
@@ -92,27 +94,34 @@ type DirectLabStartRequest struct {
 	IncludeUDP      bool     `json:"include_udp"`
 	IncludeFragment bool     `json:"include_fragment"`
 	IncludeNextGen  bool     `json:"include_nextgen"`
+	IncludeIPv6     bool     `json:"include_ipv6"`
 	RealitySNIs     []string `json:"reality_snis,omitempty"`
 }
 
 // DirectLabConfigItem describes one generated test config and its live hits.
 type DirectLabConfigItem struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Category    string   `json:"category"`
-	Protocol    string   `json:"protocol"`
-	Transport   string   `json:"transport"`
-	Security    string   `json:"security"`
-	Port        int      `json:"port"`
-	SNI         string   `json:"sni,omitempty"`
-	Path        string   `json:"path,omitempty"`
-	Recipe      string   `json:"recipe"`
-	URI         string   `json:"uri"`
-	Handshakes  int64    `json:"handshakes"`
-	TrafficHits int64    `json:"traffic_hits"`
-	UniqueIPs   []string `json:"unique_ips,omitempty"`
-	LastHit     string   `json:"last_hit,omitempty"`
-	Status      string   `json:"status"`
+	ID           string           `json:"id"`
+	Name         string           `json:"name"`
+	Category     string           `json:"category"`
+	Protocol     string           `json:"protocol"`
+	Transport    string           `json:"transport"`
+	Security     string           `json:"security"`
+	Port         int              `json:"port"`
+	SNI          string           `json:"sni,omitempty"`
+	Path         string           `json:"path,omitempty"`
+	Recipe       string           `json:"recipe"`
+	URI          string           `json:"uri"`
+	DeployTarget string           `json:"deploy_target,omitempty"`
+	DeployJSON   string           `json:"deploy_json,omitempty"`
+	Handshakes   int64            `json:"handshakes"`
+	TrafficHits  int64            `json:"traffic_hits"`
+	BytesUp      int64            `json:"bytes_up,omitempty"`
+	BytesDown    int64            `json:"bytes_down,omitempty"`
+	Sustained    bool             `json:"sustained,omitempty"`
+	UniqueIPs    []string         `json:"unique_ips,omitempty"`
+	HitsByIP     map[string]int64 `json:"hits_by_ip,omitempty"`
+	LastHit      string           `json:"last_hit,omitempty"`
+	Status       string           `json:"status"`
 }
 
 // DirectLabVisitor records a tester who opened the Guest Test Page or fetched
@@ -136,6 +145,7 @@ type DirectLabStatus struct {
 	XrayPath       string                `json:"xray_path,omitempty"`
 	XrayVersion    string                `json:"xray_version,omitempty"`
 	SingBoxVersion string                `json:"singbox_version,omitempty"`
+	ServerIPv6     string                `json:"server_ipv6,omitempty"`
 	HTTPSPort      int                   `json:"https_port,omitempty"`
 	HTTPPort       int                   `json:"http_port,omitempty"`
 	OpenPorts      []int                 `json:"open_ports,omitempty"`
@@ -155,9 +165,10 @@ type DirectLabStatus struct {
 }
 
 type labLogStat struct {
-	hits    int64
-	ips     []string
-	lastHit string
+	hits     int64
+	ips      []string
+	hitsByIP map[string]int64
+	lastHit  string
 }
 
 type labConfigRuntime struct {
@@ -184,6 +195,12 @@ type directLabInstance struct {
 	xrayPath       string
 	xrayVersion    string
 	singboxVersion string
+	serverIPv6     string
+	xrayAPIPort    int
+	xrayStatsAt    time.Time
+	xrayStatsUp    map[string]int64
+	xrayStatsDn    map[string]int64
+	sbCounters     *sbByteCounters
 	httpsPort      int
 	httpPort       int
 	openPorts      []int
@@ -561,6 +578,14 @@ func probeDirectLab(confDir string) DirectLabProbeInfo {
 		sbBin = "sing-box"
 		sbVer = singBoxFallbackVersion
 	}
+	_, v6s := PublicAddresses()
+	pubV6 := ""
+	for _, v := range v6s {
+		if ip := net.ParseIP(strings.TrimSpace(v)); ip != nil && ip.To4() == nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+			pubV6 = ip.String()
+			break
+		}
+	}
 	info := DirectLabProbeInfo{
 		OK:             true,
 		XrayFound:      bin != "",
@@ -569,6 +594,7 @@ func probeDirectLab(confDir string) DirectLabProbeInfo {
 		SingBoxFound:   sbBin != "",
 		SingBoxPath:    sbBin,
 		SingBoxVersion: sbVer,
+		IPv6:           pubV6,
 		Port443Free:    portFreeTCP(443),
 		Port80Free:     portFreeTCP(80),
 		ActiveSession:  actSess,
@@ -917,6 +943,26 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			req.ServerAddr = "127.0.0.1"
 		}
 	}
+	req.ServerIPv6 = strings.Trim(strings.TrimSpace(req.ServerIPv6), "[]")
+	if req.ServerIPv6 != "" {
+		if ip := net.ParseIP(req.ServerIPv6); ip == nil || ip.To4() != nil {
+			req.ServerIPv6 = ""
+		} else {
+			req.ServerIPv6 = ip.String()
+		}
+	}
+	if req.IncludeIPv6 && req.ServerIPv6 == "" {
+		_, v6s := PublicAddresses()
+		for _, v := range v6s {
+			if ip := net.ParseIP(strings.TrimSpace(v)); ip != nil && ip.To4() == nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+				req.ServerIPv6 = ip.String()
+				break
+			}
+		}
+		if req.ServerIPv6 == "" {
+			req.IncludeIPv6 = false
+		}
+	}
 
 	needXray := req.IncludeReality || req.IncludeDirect || req.IncludeCDN || req.IncludePlain || req.IncludeUDP || req.IncludeFragment
 	var xrayBin, xrayVer string
@@ -1150,8 +1196,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	// Client-Side TLS Fragmentation can register dedicated UUIDs on existing
 	// inbounds without opening any extra ports.
 	var (
+		realityPrivKey      string
 		realityPubKey       string
 		realitySID          string
+		realityTCPSettings  map[string]any
 		realityXHSettings   map[string]any
 		tlsXHTTPHubSettings map[string]any
 		tlsXHTTPHubTarget   *labSNITarget
@@ -1168,6 +1216,14 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			settings["clients"] = append(cur, map[string]any{"id": uuid, "email": email})
 		}
 	}
+	appendInboundClientFlow := func(settings map[string]any, uuid, flow, email string) {
+		if settings == nil {
+			return
+		}
+		if cur, ok := settings["clients"].([]map[string]any); ok {
+			settings["clients"] = append(cur, map[string]any{"id": uuid, "flow": flow, "email": email})
+		}
+	}
 
 	addrHost := req.ServerAddr
 	if ip := net.ParseIP(addrHost); ip != nil && ip.To4() == nil {
@@ -1182,6 +1238,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			return empty, fmt.Errorf("generating Reality keypair: %w", err)
 		}
 		sid := labRandHex(4)
+		realityPrivKey = privKey
 		realityPubKey = pubKey
 		realitySID = sid
 
@@ -1191,9 +1248,15 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			return empty, err
 		}
 		uRTCP := labNewUUID()
+		rtcpName := fmt.Sprintf("01-Reality-TCP-Vision-%d", httpsPort)
+		rtcpSettings := map[string]any{
+			"clients":    []map[string]any{{"id": uRTCP, "flow": "xtls-rprx-vision", "email": "c01-reality-tcp"}},
+			"decryption": "none",
+		}
+		realityTCPSettings = rtcpSettings
 		cRTCP := addCfg(DirectLabConfigItem{
 			ID:        "c01-reality-tcp",
-			Name:      fmt.Sprintf("01-Reality-TCP-Vision-%d", httpsPort),
+			Name:      rtcpName,
 			Category:  "reality",
 			Protocol:  "vless",
 			Transport: "tcp",
@@ -1202,17 +1265,17 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			SNI:       snis[0],
 			Recipe:    fmt.Sprintf("3X-UI: VLESS · TCP · Reality · Flow xtls-rprx-vision · Port %d · Dest %s:443 · SNI %s", httpsPort, snis[0], snis[0]),
 			URI: fmt.Sprintf("vless://%s@%s:%d?type=tcp&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&spx=%%2F&flow=xtls-rprx-vision#%s",
-				uRTCP, addrHost, httpsPort, pubKey, url.QueryEscape(snis[0]), sid, url.QueryEscape(fmt.Sprintf("01-Reality-TCP-Vision-%d", httpsPort))),
+				uRTCP, addrHost, httpsPort, pubKey, url.QueryEscape(snis[0]), sid, url.QueryEscape(rtcpName)),
+			DeployTarget: "3x-ui",
+			DeployJSON: build3XUIInboundJSON(rtcpName, httpsPort, "vless", rtcpSettings,
+				buildReality3XUIStreamSettings("tcp", snis[0], "", "", privKey, pubKey, sid)),
 		})
 		inbounds = append(inbounds, map[string]any{
 			"tag":      cRTCP.item.ID,
 			"listen":   "127.0.0.1",
 			"port":     pRTCP,
 			"protocol": "vless",
-			"settings": map[string]any{
-				"clients":    []map[string]any{{"id": uRTCP, "flow": "xtls-rprx-vision", "email": cRTCP.item.ID}},
-				"decryption": "none",
-			},
+			"settings": rtcpSettings,
 			"streamSettings": map[string]any{
 				"network":     "tcp",
 				"security":    "reality",
@@ -1236,9 +1299,11 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				return empty, err
 			}
 			uRXH := labNewUUID()
+			rxhName := fmt.Sprintf("02-Reality-XHTTP-%d", httpsPort)
+			rxhDeploySS := buildReality3XUIStreamSettings(xhttpNet, snis[1], xhttpPath, "", privKey, pubKey, sid)
 			cRXH := addCfg(DirectLabConfigItem{
 				ID:        "c02-reality-xhttp",
-				Name:      fmt.Sprintf("02-Reality-XHTTP-%d", httpsPort),
+				Name:      rxhName,
 				Category:  "reality",
 				Protocol:  "vless",
 				Transport: xhttpNet,
@@ -1248,13 +1313,20 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Path:      xhttpPath,
 				Recipe:    fmt.Sprintf("3X-UI: VLESS · %s (mode: auto) · Reality · Port %d · Dest %s:443 · SNI %s · Path %s", strings.ToUpper(xhttpNet), httpsPort, snis[1], snis[1], xhttpPath),
 				URI: fmt.Sprintf("vless://%s@%s:%d?type=%s&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&path=%s&mode=auto#%s",
-					uRXH, addrHost, httpsPort, xhttpNet, pubKey, url.QueryEscape(snis[1]), sid, url.QueryEscape(xhttpPath), url.QueryEscape(fmt.Sprintf("02-Reality-XHTTP-%d", httpsPort))),
+					uRXH, addrHost, httpsPort, xhttpNet, pubKey, url.QueryEscape(snis[1]), sid, url.QueryEscape(xhttpPath), url.QueryEscape(rxhName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(rxhName, httpsPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uRXH}}, "decryption": "none"}, rxhDeploySS),
 			})
 			rxhClients := []map[string]any{{"id": uRXH, "email": cRXH.item.ID}}
 			rxhHits := []*labConfigRuntime{cRXH}
 			if xhttpNet == "xhttp" {
 				uRXHPkt := labNewUUID()
 				pktName := fmt.Sprintf("02b-Reality-XHTTP-PacketUp-%d", httpsPort)
+				pktDeploySS := buildReality3XUIStreamSettings("xhttp", snis[1], xhttpPath, "", privKey, pubKey, sid)
+				if xm, ok := pktDeploySS["xhttpSettings"].(map[string]any); ok {
+					xm["mode"] = "packet-up"
+				}
 				cRXHPkt := addCfg(DirectLabConfigItem{
 					ID:        "c02b-reality-xhttp-pktup",
 					Name:      pktName,
@@ -1268,6 +1340,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 					Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP (mode: packet-up) · Reality · Port %d · Dest %s:443 · SNI %s · Path %s", httpsPort, snis[1], snis[1], xhttpPath),
 					URI: fmt.Sprintf("vless://%s@%s:%d?type=xhttp&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&path=%s&mode=packet-up#%s",
 						uRXHPkt, addrHost, httpsPort, pubKey, url.QueryEscape(snis[1]), sid, url.QueryEscape(xhttpPath), url.QueryEscape(pktName)),
+					DeployTarget: "3x-ui",
+					DeployJSON: build3XUIInboundJSON(pktName, httpsPort, "vless",
+						map[string]any{"clients": []map[string]any{{"id": uRXHPkt}}, "decryption": "none"}, pktDeploySS),
 				})
 				rxhClients = append(rxhClients, map[string]any{"id": uRXHPkt, "email": cRXHPkt.item.ID})
 				rxhHits = append(rxhHits, cRXHPkt)
@@ -1308,9 +1383,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			return empty, err
 		}
 		uRGRPC := labNewUUID()
+		rgrpcName := fmt.Sprintf("03-Reality-gRPC-%d", httpsPort)
 		cRGRPC := addCfg(DirectLabConfigItem{
 			ID:        "c03-reality-grpc",
-			Name:      fmt.Sprintf("03-Reality-gRPC-%d", httpsPort),
+			Name:      rgrpcName,
 			Category:  "reality",
 			Protocol:  "vless",
 			Transport: "grpc",
@@ -1320,7 +1396,11 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			Path:      grpcSvc,
 			Recipe:    fmt.Sprintf("3X-UI: VLESS · gRPC · Reality · Port %d · Dest %s:443 · SNI %s · ServiceName %s", httpsPort, snis[2], snis[2], grpcSvc),
 			URI: fmt.Sprintf("vless://%s@%s:%d?type=grpc&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&serviceName=%s&mode=gun#%s",
-				uRGRPC, addrHost, httpsPort, pubKey, url.QueryEscape(snis[2]), sid, url.QueryEscape(grpcSvc), url.QueryEscape(fmt.Sprintf("03-Reality-gRPC-%d", httpsPort))),
+				uRGRPC, addrHost, httpsPort, pubKey, url.QueryEscape(snis[2]), sid, url.QueryEscape(grpcSvc), url.QueryEscape(rgrpcName)),
+			DeployTarget: "3x-ui",
+			DeployJSON: build3XUIInboundJSON(rgrpcName, httpsPort, "vless",
+				map[string]any{"clients": []map[string]any{{"id": uRGRPC}}, "decryption": "none"},
+				buildReality3XUIStreamSettings("grpc", snis[2], "", grpcSvc, privKey, pubKey, sid)),
 		})
 		inbounds = append(inbounds, map[string]any{
 			"tag":      cRGRPC.item.ID,
@@ -1351,9 +1431,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				return empty, err
 			}
 			uRAlt := labNewUUID()
+			raltName := fmt.Sprintf("04-Reality-TCP-AltPort-%d", altTLSPort)
 			cRAlt := addCfg(DirectLabConfigItem{
 				ID:        "c04-reality-altport",
-				Name:      fmt.Sprintf("04-Reality-TCP-AltPort-%d", altTLSPort),
+				Name:      raltName,
 				Category:  "reality",
 				Protocol:  "vless",
 				Transport: "tcp",
@@ -1362,7 +1443,11 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				SNI:       snis[0],
 				Recipe:    fmt.Sprintf("3X-UI: VLESS · TCP · Reality · Flow xtls-rprx-vision · Port %d · Dest %s:443", altTLSPort, snis[0]),
 				URI: fmt.Sprintf("vless://%s@%s:%d?type=tcp&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&spx=%%2F&flow=xtls-rprx-vision#%s",
-					uRAlt, addrHost, altTLSPort, pubKey, url.QueryEscape(snis[0]), sid, url.QueryEscape(fmt.Sprintf("04-Reality-TCP-AltPort-%d", altTLSPort))),
+					uRAlt, addrHost, altTLSPort, pubKey, url.QueryEscape(snis[0]), sid, url.QueryEscape(raltName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(raltName, altTLSPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uRAlt, "flow": "xtls-rprx-vision"}}, "decryption": "none"},
+					buildReality3XUIStreamSettings("tcp", snis[0], "", "", privKey, pubKey, sid)),
 			})
 			inbounds = append(inbounds, map[string]any{
 				"tag":      cRAlt.item.ID,
@@ -1427,13 +1512,29 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 
 		var hubHits []*labConfigRuntime
 		var hubClients []map[string]any
+		tlsStreamBase := func(netw string, alpn []string, extraKey string, extraVal any) map[string]any {
+			m := map[string]any{
+				"network":  netw,
+				"security": "tls",
+				"tlsSettings": map[string]any{
+					"serverName":   dom,
+					"alpn":         alpn,
+					"certificates": []map[string]any{{"certificateFile": certFile, "keyFile": keyFile}},
+				},
+			}
+			if extraKey != "" {
+				m[extraKey] = extraVal
+			}
+			return m
+		}
 
 		// Direct TLS also supports VLESS TCP Vision directly on the TLS Hub (CF CDN only proxies HTTP/WS/XHTTP/gRPC).
 		if !isCDN {
 			uVis := labNewUUID()
+			visName := fmt.Sprintf("%02d-%s-Vision-%d", numOffset, labelPrefix, httpsPort)
 			cVis := addCfg(DirectLabConfigItem{
 				ID:        fmt.Sprintf("c%02d-direct-vision", numOffset),
-				Name:      fmt.Sprintf("%02d-%s-Vision-%d", numOffset, labelPrefix, httpsPort),
+				Name:      visName,
 				Category:  cat,
 				Protocol:  "vless",
 				Transport: "tcp",
@@ -1442,7 +1543,11 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				SNI:       dom,
 				Recipe:    fmt.Sprintf("3X-UI: VLESS · TCP · Real TLS · Flow xtls-rprx-vision · Port %d · Domain/SNI %s (with Decoy Website fallback)", httpsPort, dom),
 				URI: fmt.Sprintf("vless://%s@%s:%d?type=tcp&security=tls&sni=%s&fp=chrome&flow=xtls-rprx-vision%s#%s",
-					uVis, connectHost, httpsPort, url.QueryEscape(dom), insecureQ, url.QueryEscape(fmt.Sprintf("%02d-%s-Vision-%d", numOffset, labelPrefix, httpsPort))),
+					uVis, connectHost, httpsPort, url.QueryEscape(dom), insecureQ, url.QueryEscape(visName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(visName, httpsPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uVis, "flow": "xtls-rprx-vision"}}, "decryption": "none"},
+					tlsStreamBase("tcp", []string{"h2", "http/1.1"}, "", nil)),
 			})
 			hubClients = append(hubClients, map[string]any{"id": uVis, "flow": "xtls-rprx-vision", "email": cVis.item.ID})
 			hubHits = append(hubHits, cVis)
@@ -1454,9 +1559,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 
 		// VLESS + Real TLS + WebSocket
 		uWS := labNewUUID()
+		wsName := fmt.Sprintf("%02d-%s-WS-%d", numOffset, labelPrefix, httpsPort)
 		cWS := addCfg(DirectLabConfigItem{
 			ID:        fmt.Sprintf("c%02d-%s-ws", numOffset, cat),
-			Name:      fmt.Sprintf("%02d-%s-WS-%d", numOffset, labelPrefix, httpsPort),
+			Name:      wsName,
 			Category:  cat,
 			Protocol:  "vless",
 			Transport: "ws",
@@ -1467,16 +1573,21 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			Recipe:    fmt.Sprintf("3X-UI: VLESS · WebSocket · Real TLS · Port %d · SNI/Host %s · Path %s (behind Decoy Website)", httpsPort, dom, wsPath),
 			URI: fmt.Sprintf("vless://%s@%s:%d?type=ws&security=tls&sni=%s&host=%s&path=%s&fp=chrome%s#%s",
 				uWS, connectHost, httpsPort, url.QueryEscape(dom), url.QueryEscape(dom), url.QueryEscape(wsPath), insecureQ,
-				url.QueryEscape(fmt.Sprintf("%02d-%s-WS-%d", numOffset, labelPrefix, httpsPort))),
+				url.QueryEscape(wsName)),
+			DeployTarget: "3x-ui",
+			DeployJSON: build3XUIInboundJSON(wsName, httpsPort, "vless",
+				map[string]any{"clients": []map[string]any{{"id": uWS}}, "decryption": "none"},
+				tlsStreamBase("ws", []string{"http/1.1"}, "wsSettings", map[string]any{"path": wsPath, "host": dom})),
 		})
 		hubHits = append(hubHits, cWS)
 		numOffset++
 
 		// VLESS + Real TLS + HTTPUpgrade
 		uHU := labNewUUID()
+		huName := fmt.Sprintf("%02d-%s-HTTPUpgrade-%d", numOffset, labelPrefix, httpsPort)
 		cHU := addCfg(DirectLabConfigItem{
 			ID:        fmt.Sprintf("c%02d-%s-hu", numOffset, cat),
-			Name:      fmt.Sprintf("%02d-%s-HTTPUpgrade-%d", numOffset, labelPrefix, httpsPort),
+			Name:      huName,
 			Category:  cat,
 			Protocol:  "vless",
 			Transport: "httpupgrade",
@@ -1487,7 +1598,11 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			Recipe:    fmt.Sprintf("3X-UI: VLESS · HTTPUpgrade · Real TLS · Port %d · SNI/Host %s · Path %s", httpsPort, dom, huPath),
 			URI: fmt.Sprintf("vless://%s@%s:%d?type=httpupgrade&security=tls&sni=%s&host=%s&path=%s&fp=chrome%s#%s",
 				uHU, connectHost, httpsPort, url.QueryEscape(dom), url.QueryEscape(dom), url.QueryEscape(huPath), insecureQ,
-				url.QueryEscape(fmt.Sprintf("%02d-%s-HTTPUpgrade-%d", numOffset, labelPrefix, httpsPort))),
+				url.QueryEscape(huName)),
+			DeployTarget: "3x-ui",
+			DeployJSON: build3XUIInboundJSON(huName, httpsPort, "vless",
+				map[string]any{"clients": []map[string]any{{"id": uHU}}, "decryption": "none"},
+				tlsStreamBase("httpupgrade", []string{"http/1.1"}, "httpupgradeSettings", map[string]any{"path": huPath, "host": dom})),
 		})
 		hubHits = append(hubHits, cHU)
 		numOffset++
@@ -1505,17 +1620,21 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		}
 		vmRaw, _ := json.Marshal(vmPayload)
 		cVM := addCfg(DirectLabConfigItem{
-			ID:        fmt.Sprintf("c%02d-%s-vmess-ws", numOffset, cat),
-			Name:      vmName,
-			Category:  cat,
-			Protocol:  "vmess",
-			Transport: "ws",
-			Security:  "tls",
-			Port:      httpsPort,
-			SNI:       dom,
-			Path:      vmwsPath,
-			Recipe:    fmt.Sprintf("3X-UI: VMess · WebSocket · Real TLS · Port %d · SNI/Host %s · Path %s", httpsPort, dom, vmwsPath),
-			URI:       "vmess://" + base64.StdEncoding.EncodeToString(vmRaw),
+			ID:           fmt.Sprintf("c%02d-%s-vmess-ws", numOffset, cat),
+			Name:         vmName,
+			Category:     cat,
+			Protocol:     "vmess",
+			Transport:    "ws",
+			Security:     "tls",
+			Port:         httpsPort,
+			SNI:          dom,
+			Path:         vmwsPath,
+			Recipe:       fmt.Sprintf("3X-UI: VMess · WebSocket · Real TLS · Port %d · SNI/Host %s · Path %s", httpsPort, dom, vmwsPath),
+			URI:          "vmess://" + base64.StdEncoding.EncodeToString(vmRaw),
+			DeployTarget: "3x-ui",
+			DeployJSON: build3XUIInboundJSON(vmName, httpsPort, "vmess",
+				map[string]any{"clients": []map[string]any{{"id": uVM}}},
+				tlsStreamBase("ws", []string{"http/1.1"}, "wsSettings", map[string]any{"path": vmwsPath, "host": dom})),
 		})
 		hubHits = append(hubHits, cVM)
 		numOffset++
@@ -1595,6 +1714,12 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		if xhttpPort > 0 && xhttpNet != "" {
 			uXH := labNewUUID()
 			xhName := fmt.Sprintf("%02d-%s-XHTTP-%d", numOffset, labelPrefix, xhttpPort)
+			xhExtraKey := "xhttpSettings"
+			xhExtraVal := map[string]any{"path": xhttpPath, "host": dom, "mode": "auto"}
+			if xhttpNet != "xhttp" {
+				xhExtraKey = "splithttpSettings"
+				xhExtraVal = map[string]any{"path": xhttpPath, "host": dom}
+			}
 			cXH := addCfg(DirectLabConfigItem{
 				ID:        fmt.Sprintf("c%02d-%s-xhttp", numOffset, cat),
 				Name:      xhName,
@@ -1608,6 +1733,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Recipe:    fmt.Sprintf("3X-UI: VLESS · %s (mode: auto) · Real TLS · Port %d · SNI/Host %s · Path %s", strings.ToUpper(xhttpNet), xhttpPort, dom, xhttpPath),
 				URI: fmt.Sprintf("vless://%s@%s:%d?type=%s&security=tls&sni=%s&host=%s&path=%s&mode=auto&fp=chrome%s#%s",
 					uXH, connectHost, xhttpPort, xhttpNet, url.QueryEscape(dom), url.QueryEscape(dom), url.QueryEscape(xhttpPath), insecureQ, url.QueryEscape(xhName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(xhName, xhttpPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uXH}}, "decryption": "none"},
+					tlsStreamBase(xhttpNet, []string{"h2", "http/1.1"}, xhExtraKey, xhExtraVal)),
 			})
 			xhClients := []map[string]any{{"id": uXH, "email": cXH.item.ID}}
 			xhHits := []*labConfigRuntime{cXH}
@@ -1627,6 +1756,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 					Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP (mode: packet-up) · Real TLS · Port %d · SNI/Host %s · Path %s", xhttpPort, dom, xhttpPath),
 					URI: fmt.Sprintf("vless://%s@%s:%d?type=xhttp&security=tls&sni=%s&host=%s&path=%s&mode=packet-up&fp=chrome%s#%s",
 						uXHPkt, connectHost, xhttpPort, url.QueryEscape(dom), url.QueryEscape(dom), url.QueryEscape(xhttpPath), insecureQ, url.QueryEscape(pktName)),
+					DeployTarget: "3x-ui",
+					DeployJSON: build3XUIInboundJSON(pktName, xhttpPort, "vless",
+						map[string]any{"clients": []map[string]any{{"id": uXHPkt}}, "decryption": "none"},
+						tlsStreamBase("xhttp", []string{"h2", "http/1.1"}, "xhttpSettings", map[string]any{"path": xhttpPath, "host": dom, "mode": "packet-up"})),
 				})
 				xhClients = append(xhClients, map[string]any{"id": uXHPkt, "email": cXHPkt.item.ID})
 				xhHits = append(xhHits, cXHPkt)
@@ -1698,6 +1831,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Recipe:    fmt.Sprintf("3X-UI: VLESS · gRPC · Real TLS · Port %d · SNI %s · ServiceName %s", grpcPort, dom, grpcSvc),
 				URI: fmt.Sprintf("vless://%s@%s:%d?type=grpc&security=tls&sni=%s&serviceName=%s&mode=gun&fp=chrome%s#%s",
 					uGR, connectHost, grpcPort, url.QueryEscape(dom), url.QueryEscape(grpcSvc), insecureQ, url.QueryEscape(grName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(grName, grpcPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uGR}}, "decryption": "none"},
+					tlsStreamBase("grpc", []string{"h2"}, "grpcSettings", map[string]any{"serviceName": grpcSvc, "multiMode": false})),
 			})
 			inbounds = append(inbounds, map[string]any{
 				"tag":      cGR.item.ID,
@@ -1740,6 +1877,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Recipe:    fmt.Sprintf("3X-UI: Trojan · TCP · Real TLS · Port %d · SNI %s", altTLSPort, dom),
 				URI: fmt.Sprintf("trojan://%s@%s:%d?type=tcp&security=tls&sni=%s&fp=chrome%s#%s",
 					url.QueryEscape(trPass), connectHost, altTLSPort, url.QueryEscape(dom), insecureQ, url.QueryEscape(trName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(trName, altTLSPort, "trojan",
+					map[string]any{"clients": []map[string]any{{"password": trPass}}, "fallbacks": []any{}},
+					tlsStreamBase("tcp", []string{"http/1.1"}, "", nil)),
 			})
 			inbounds = append(inbounds, map[string]any{
 				"tag":      cTr.item.ID,
@@ -1798,42 +1939,46 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			"id": uHTTP, "aid": "0", "scy": "auto", "net": "tcp", "type": "http",
 			"host": httpHost, "path": "/", "tls": "none",
 		})
-		cHTTP := addCfg(DirectLabConfigItem{
-			ID:        "c17-plain-tcp-http",
-			Name:      vmHTTPName,
-			Category:  "plain",
-			Protocol:  "vmess",
-			Transport: "tcp-http",
-			Security:  "none",
-			Port:      plainHTTPPort,
-			SNI:       httpHost,
-			Path:      "/",
-			Recipe:    fmt.Sprintf("3X-UI: VMess · TCP · HTTP Header Obfs · No TLS · Port %d · Host %s", plainHTTPPort, httpHost),
-			URI:       "vmess://" + base64.StdEncoding.EncodeToString(vmHTTPRaw),
-		})
-		inbounds = append(inbounds, map[string]any{
-			"tag":      cHTTP.item.ID,
-			"listen":   "0.0.0.0",
-			"port":     plainHTTPPort,
-			"protocol": "vmess",
-			"settings": map[string]any{"clients": []map[string]any{{"id": uHTTP, "email": cHTTP.item.ID}}},
-			"streamSettings": map[string]any{
-				"network":  "tcp",
-				"security": "none",
-				"tcpSettings": map[string]any{
-					"header": map[string]any{
-						"type": "http",
-						"request": map[string]any{
-							"version": "1.1",
-							"method":  "GET",
-							"path":    []string{"/"},
-							"headers": map[string]any{
-								"Host": []string{httpHost},
-							},
+		httpStream := map[string]any{
+			"network":  "tcp",
+			"security": "none",
+			"tcpSettings": map[string]any{
+				"header": map[string]any{
+					"type": "http",
+					"request": map[string]any{
+						"version": "1.1",
+						"method":  "GET",
+						"path":    []string{"/"},
+						"headers": map[string]any{
+							"Host": []string{httpHost},
 						},
 					},
 				},
 			},
+		}
+		cHTTP := addCfg(DirectLabConfigItem{
+			ID:           "c17-plain-tcp-http",
+			Name:         vmHTTPName,
+			Category:     "plain",
+			Protocol:     "vmess",
+			Transport:    "tcp-http",
+			Security:     "none",
+			Port:         plainHTTPPort,
+			SNI:          httpHost,
+			Path:         "/",
+			Recipe:       fmt.Sprintf("3X-UI: VMess · TCP · HTTP Header Obfs · No TLS · Port %d · Host %s", plainHTTPPort, httpHost),
+			URI:          "vmess://" + base64.StdEncoding.EncodeToString(vmHTTPRaw),
+			DeployTarget: "3x-ui",
+			DeployJSON: build3XUIInboundJSON(vmHTTPName, plainHTTPPort, "vmess",
+				map[string]any{"clients": []map[string]any{{"id": uHTTP}}}, httpStream),
+		})
+		inbounds = append(inbounds, map[string]any{
+			"tag":            cHTTP.item.ID,
+			"listen":         "0.0.0.0",
+			"port":           plainHTTPPort,
+			"protocol":       "vmess",
+			"settings":       map[string]any{"clients": []map[string]any{{"id": uHTTP, "email": cHTTP.item.ID}}},
+			"streamSettings": httpStream,
 		})
 
 		// 18. VLESS + Plain WebSocket (No TLS) — direct (or via CF HTTP if CF CDN enabled!)
@@ -1849,6 +1994,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			pwsHdrHost = req.CDNDomain
 			pwsLabel = fmt.Sprintf("18-CF-HTTP-WS-NoTLS-%d", plainWSPort)
 		}
+		pwsStream := map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": plainWSPath}}
 		cPWS := addCfg(DirectLabConfigItem{
 			ID:        "c18-plain-ws",
 			Name:      pwsLabel,
@@ -1862,6 +2008,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			Recipe:    fmt.Sprintf("3X-UI: VLESS · WebSocket · No TLS · Port %d · Host %s · Path %s", plainWSPort, pwsHdrHost, plainWSPath),
 			URI: fmt.Sprintf("vless://%s@%s:%d?type=ws&security=none&host=%s&path=%s#%s",
 				uPWS, pwsHost, plainWSPort, url.QueryEscape(pwsHdrHost), url.QueryEscape(plainWSPath), url.QueryEscape(pwsLabel)),
+			DeployTarget: "3x-ui",
+			DeployJSON: build3XUIInboundJSON(pwsLabel, plainWSPort, "vless",
+				map[string]any{"clients": []map[string]any{{"id": uPWS}}, "decryption": "none"}, pwsStream),
 		})
 		inbounds = append(inbounds, map[string]any{
 			"tag":            cPWS.item.ID,
@@ -1869,35 +2018,38 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			"port":           plainWSPort,
 			"protocol":       "vless",
 			"settings":       map[string]any{"clients": []map[string]any{{"id": uPWS, "email": cPWS.item.ID}}, "decryption": "none"},
-			"streamSettings": map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": plainWSPath}},
+			"streamSettings": pwsStream,
 		})
 
 		// 19. Shadowsocks-2022 baseline
 		ssKey := labNewSS2022Key()
 		ssName := fmt.Sprintf("19-Shadowsocks-2022-%d", ssPort)
 		ssAuth := base64.StdEncoding.EncodeToString([]byte("2022-blake3-aes-128-gcm:" + ssKey))
+		ssSettings := map[string]any{
+			"method":   "2022-blake3-aes-128-gcm",
+			"password": ssKey,
+			"network":  "tcp,udp",
+			"email":    "c19-ss2022",
+		}
 		cSS := addCfg(DirectLabConfigItem{
-			ID:        "c19-ss2022",
-			Name:      ssName,
-			Category:  "plain",
-			Protocol:  "shadowsocks",
-			Transport: "tcp",
-			Security:  "none",
-			Port:      ssPort,
-			Recipe:    fmt.Sprintf("3X-UI: Shadowsocks · 2022-blake3-aes-128-gcm · Port %d", ssPort),
-			URI:       fmt.Sprintf("ss://%s@%s:%d#%s", ssAuth, addrHost, ssPort, url.QueryEscape(ssName)),
+			ID:           "c19-ss2022",
+			Name:         ssName,
+			Category:     "plain",
+			Protocol:     "shadowsocks",
+			Transport:    "tcp",
+			Security:     "none",
+			Port:         ssPort,
+			Recipe:       fmt.Sprintf("3X-UI: Shadowsocks · 2022-blake3-aes-128-gcm · Port %d", ssPort),
+			URI:          fmt.Sprintf("ss://%s@%s:%d#%s", ssAuth, addrHost, ssPort, url.QueryEscape(ssName)),
+			DeployTarget: "3x-ui",
+			DeployJSON:   build3XUIInboundJSON(ssName, ssPort, "shadowsocks", ssSettings, map[string]any{"network": "tcp", "security": "none"}),
 		})
 		inbounds = append(inbounds, map[string]any{
 			"tag":      cSS.item.ID,
 			"listen":   "0.0.0.0",
 			"port":     ssPort,
 			"protocol": "shadowsocks",
-			"settings": map[string]any{
-				"method":   "2022-blake3-aes-128-gcm",
-				"password": ssKey,
-				"network":  "tcp,udp",
-				"email":    cSS.item.ID,
-			},
+			"settings": ssSettings,
 		})
 	}
 
@@ -1972,6 +2124,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				Recipe:    fmt.Sprintf("3X-UI: VLESS · mKCP (UDP) · Header %s (%s) · Seed %s · No TLS · Port %d", v.label, v.hdrType, seed, kp),
 				URI: fmt.Sprintf("vless://%s@%s:%d?encryption=none&type=kcp&security=none&headerType=%s&seed=%s%s#%s",
 					uKCP, addrHost, kp, url.QueryEscape(v.hdrType), url.QueryEscape(seed), fmQuery, url.QueryEscape(kName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(kName, kp, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uKCP}}, "decryption": "none"}, ss),
 			})
 			inbounds = append(inbounds, map[string]any{
 				"tag":      cKCP.item.ID,
@@ -2043,17 +2198,26 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			uDual := labNewUUID()
 			dName := fmt.Sprintf("24-DualPath-CF-Up-Direct-Down-%d", xhttpPort)
 			cDual := addCfg(DirectLabConfigItem{
-				ID:        "c24-xhttp-dual-cf-direct",
-				Name:      dName,
-				Category:  "xhttp-dual",
-				Protocol:  "vless",
-				Transport: "xhttp-dual",
-				Security:  "tls",
-				Port:      xhttpPort,
-				SNI:       req.CDNDomain + " / " + req.DirectDomain,
-				Path:      xhttpPath,
-				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path (shared SAN TLS inbound) · Upload CF CDN (%s:%d, stream-up) -> Download Direct TLS (%s:%d, auto) · Path %s", req.CDNDomain, xhttpPort, req.DirectDomain, xhttpPort, xhttpPath),
-				URI:       buildXHTTPDualPathURI(uDual, cfConnectPlain, xhttpPort, "tls", req.CDNDomain, xhttpPath, "", "", false, makeTLSDownSettings(req.DirectDomain, req.DirectDomain, directSelfSigned), dName),
+				ID:           "c24-xhttp-dual-cf-direct",
+				Name:         dName,
+				Category:     "xhttp-dual",
+				Protocol:     "vless",
+				Transport:    "xhttp-dual",
+				Security:     "tls",
+				Port:         xhttpPort,
+				SNI:          req.CDNDomain + " / " + req.DirectDomain,
+				Path:         xhttpPath,
+				Recipe:       fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path (shared SAN TLS inbound) · Upload CF CDN (%s:%d, stream-up) -> Download Direct TLS (%s:%d, auto) · Path %s", req.CDNDomain, xhttpPort, req.DirectDomain, xhttpPort, xhttpPath),
+				URI:          buildXHTTPDualPathURI(uDual, cfConnectPlain, xhttpPort, "tls", req.CDNDomain, xhttpPath, "", "", false, makeTLSDownSettings(req.DirectDomain, req.DirectDomain, directSelfSigned), dName),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(dName, xhttpPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uDual}}, "decryption": "none"},
+					map[string]any{
+						"network":       "xhttp",
+						"security":      "tls",
+						"xhttpSettings": map[string]any{"path": xhttpPath, "mode": "auto"},
+						"tlsSettings":   map[string]any{"serverName": req.DirectDomain, "alpn": []string{"h2", "http/1.1"}},
+					}),
 			})
 			appendInboundClient(tlsXHTTPHubSettings, uDual, cDual.item.ID)
 			if tlsXHTTPHubTarget != nil {
@@ -2066,17 +2230,26 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			uDual := labNewUUID()
 			dName := fmt.Sprintf("25-DualPath-Direct-Up-CF-Down-%d", xhttpPort)
 			cDual := addCfg(DirectLabConfigItem{
-				ID:        "c25-xhttp-dual-direct-cf",
-				Name:      dName,
-				Category:  "xhttp-dual",
-				Protocol:  "vless",
-				Transport: "xhttp-dual",
-				Security:  "tls",
-				Port:      xhttpPort,
-				SNI:       req.DirectDomain + " / " + req.CDNDomain,
-				Path:      xhttpPath,
-				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path (shared SAN TLS inbound) · Upload Direct TLS (%s:%d, stream-up) -> Download CF CDN (%s:%d, auto) · Path %s", req.DirectDomain, xhttpPort, req.CDNDomain, xhttpPort, xhttpPath),
-				URI:       buildXHTTPDualPathURI(uDual, req.DirectDomain, xhttpPort, "tls", req.DirectDomain, xhttpPath, "", "", directSelfSigned, makeTLSDownSettings(cfConnectPlain, req.CDNDomain, false), dName),
+				ID:           "c25-xhttp-dual-direct-cf",
+				Name:         dName,
+				Category:     "xhttp-dual",
+				Protocol:     "vless",
+				Transport:    "xhttp-dual",
+				Security:     "tls",
+				Port:         xhttpPort,
+				SNI:          req.DirectDomain + " / " + req.CDNDomain,
+				Path:         xhttpPath,
+				Recipe:       fmt.Sprintf("3X-UI: VLESS · XHTTP Dual-Path (shared SAN TLS inbound) · Upload Direct TLS (%s:%d, stream-up) -> Download CF CDN (%s:%d, auto) · Path %s", req.DirectDomain, xhttpPort, req.CDNDomain, xhttpPort, xhttpPath),
+				URI:          buildXHTTPDualPathURI(uDual, req.DirectDomain, xhttpPort, "tls", req.DirectDomain, xhttpPath, "", "", directSelfSigned, makeTLSDownSettings(cfConnectPlain, req.CDNDomain, false), dName),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(dName, xhttpPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uDual}}, "decryption": "none"},
+					map[string]any{
+						"network":       "xhttp",
+						"security":      "tls",
+						"xhttpSettings": map[string]any{"path": xhttpPath, "mode": "auto"},
+						"tlsSettings":   map[string]any{"serverName": req.DirectDomain, "alpn": []string{"h2", "http/1.1"}},
+					}),
 			})
 			appendInboundClient(tlsXHTTPHubSettings, uDual, cDual.item.ID)
 			if tlsXHTTPHubTarget != nil {
@@ -2089,17 +2262,21 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			uDual := labNewUUID()
 			dName := fmt.Sprintf("26-DualPath-Reality-Split-%d", httpsPort)
 			cDual := addCfg(DirectLabConfigItem{
-				ID:        "c26-xhttp-dual-reality-split",
-				Name:      dName,
-				Category:  "xhttp-dual",
-				Protocol:  "vless",
-				Transport: "xhttp-dual",
-				Security:  "reality",
-				Port:      httpsPort,
-				SNI:       snis[1],
-				Path:      xhttpPath,
-				Recipe:    fmt.Sprintf("3X-UI: VLESS · XHTTP Split-Stream · Reality (%s:%d) · Upload stream-up + separate Download stream (downloadSettings) · Path %s", snis[1], httpsPort, xhttpPath),
-				URI:       buildXHTTPDualPathURI(uDual, labCleanHostAddr(req.ServerAddr), httpsPort, "reality", snis[1], xhttpPath, realityPubKey, realitySID, false, makeRealityDownSettings(), dName),
+				ID:           "c26-xhttp-dual-reality-split",
+				Name:         dName,
+				Category:     "xhttp-dual",
+				Protocol:     "vless",
+				Transport:    "xhttp-dual",
+				Security:     "reality",
+				Port:         httpsPort,
+				SNI:          snis[1],
+				Path:         xhttpPath,
+				Recipe:       fmt.Sprintf("3X-UI: VLESS · XHTTP Split-Stream · Reality (%s:%d) · Upload stream-up + separate Download stream (downloadSettings) · Path %s", snis[1], httpsPort, xhttpPath),
+				URI:          buildXHTTPDualPathURI(uDual, labCleanHostAddr(req.ServerAddr), httpsPort, "reality", snis[1], xhttpPath, realityPubKey, realitySID, false, makeRealityDownSettings(), dName),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(dName, httpsPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uDual}}, "decryption": "none"},
+					buildReality3XUIStreamSettings("xhttp", snis[1], xhttpPath, "", realityPrivKey, realityPubKey, realitySID)),
 			})
 			appendInboundClient(realityXHSettings, uDual, cDual.item.ID)
 			if t := primaryRoutes[snis[1]]; t != nil {
@@ -2141,18 +2318,35 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			}
 			fragURI := fmt.Sprintf("vless://%s@%s:%d?%s#%s", uFrag, hostDisp, port, q.Encode(), url.QueryEscape(name))
 
+			fragStream := map[string]any{
+				"network":  transport,
+				"security": "tls",
+				"tlsSettings": map[string]any{
+					"serverName": sni,
+					"alpn":       []string{"http/1.1"},
+				},
+			}
+			if transport == "xhttp" {
+				fragStream["tlsSettings"].(map[string]any)["alpn"] = []string{"h2", "http/1.1"}
+				fragStream["xhttpSettings"] = map[string]any{"path": path, "host": sni, "mode": "auto"}
+			} else {
+				fragStream["wsSettings"] = map[string]any{"path": path, "host": sni}
+			}
 			cFrag := addCfg(DirectLabConfigItem{
-				ID:        id,
-				Name:      name,
-				Category:  "tls-fragment",
-				Protocol:  "vless",
-				Transport: transport + "+frag",
-				Security:  "tls-fragment",
-				Port:      port,
-				SNI:       sni,
-				Path:      path,
-				Recipe:    fmt.Sprintf("3X-UI: VLESS · %s · Real TLS · Port %d · SNI %s · Path %s + Client TLS Fragment (packets: tlshello, length: 10-20, interval: 10-20)", strings.ToUpper(transport), port, sni, path),
-				URI:       fragURI,
+				ID:           id,
+				Name:         name,
+				Category:     "tls-fragment",
+				Protocol:     "vless",
+				Transport:    transport + "+frag",
+				Security:     "tls-fragment",
+				Port:         port,
+				SNI:          sni,
+				Path:         path,
+				Recipe:       fmt.Sprintf("3X-UI: VLESS · %s · Real TLS · Port %d · SNI %s · Path %s + Client TLS Fragment (packets: tlshello, length: 10-20, interval: 10-20)", strings.ToUpper(transport), port, sni, path),
+				URI:          fragURI,
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(name, port, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uFrag}}, "decryption": "none"}, fragStream),
 			})
 			appendInboundClient(targetSettings, uFrag, cFrag.item.ID)
 			if routeTarget != nil {
@@ -2181,36 +2375,160 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		}
 	}
 
+	// ---- Group I: Focused IPv6 Direct Variants (3–4 configs max; zero extra ports) ----
+	if req.IncludeIPv6 && req.ServerIPv6 != "" {
+		v6Host := "[" + req.ServerIPv6 + "]"
+		if req.IncludeReality && realityTCPSettings != nil {
+			uV6Vis := labNewUUID()
+			v6VisName := fmt.Sprintf("35-IPv6-Reality-Vision-%d", httpsPort)
+			cV6Vis := addCfg(DirectLabConfigItem{
+				ID:        "c35-ipv6-reality-vision",
+				Name:      v6VisName,
+				Category:  "ipv6",
+				Protocol:  "vless",
+				Transport: "tcp",
+				Security:  "reality",
+				Port:      httpsPort,
+				SNI:       snis[0],
+				Recipe:    fmt.Sprintf("3X-UI (IPv6 %s): VLESS · TCP · Reality · Flow xtls-rprx-vision · Port %d · Dest %s:443", req.ServerIPv6, httpsPort, snis[0]),
+				URI: fmt.Sprintf("vless://%s@%s:%d?type=tcp&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&spx=%%2F&flow=xtls-rprx-vision#%s",
+					uV6Vis, v6Host, httpsPort, realityPubKey, url.QueryEscape(snis[0]), realitySID, url.QueryEscape(v6VisName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(v6VisName, httpsPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uV6Vis, "flow": "xtls-rprx-vision"}}, "decryption": "none"},
+					buildReality3XUIStreamSettings("tcp", snis[0], "", "", realityPrivKey, realityPubKey, realitySID)),
+			})
+			appendInboundClientFlow(realityTCPSettings, uV6Vis, "xtls-rprx-vision", cV6Vis.item.ID)
+			if t := primaryRoutes[snis[0]]; t != nil {
+				t.hits = append(t.hits, cV6Vis)
+			}
+		}
+		if req.IncludeReality && xhttpNet == "xhttp" && realityXHSettings != nil {
+			uV6XH := labNewUUID()
+			v6XHName := fmt.Sprintf("36-IPv6-Reality-XHTTP-%d", httpsPort)
+			cV6XH := addCfg(DirectLabConfigItem{
+				ID:        "c36-ipv6-reality-xhttp",
+				Name:      v6XHName,
+				Category:  "ipv6",
+				Protocol:  "vless",
+				Transport: "xhttp",
+				Security:  "reality",
+				Port:      httpsPort,
+				SNI:       snis[1],
+				Path:      xhttpPath,
+				Recipe:    fmt.Sprintf("3X-UI (IPv6 %s): VLESS · XHTTP · Reality · Port %d · Dest %s:443 · Path %s", req.ServerIPv6, httpsPort, snis[1], xhttpPath),
+				URI: fmt.Sprintf("vless://%s@%s:%d?type=xhttp&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&path=%s&mode=auto#%s",
+					uV6XH, v6Host, httpsPort, realityPubKey, url.QueryEscape(snis[1]), realitySID, url.QueryEscape(xhttpPath), url.QueryEscape(v6XHName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(v6XHName, httpsPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uV6XH}}, "decryption": "none"},
+					buildReality3XUIStreamSettings("xhttp", snis[1], xhttpPath, "", realityPrivKey, realityPubKey, realitySID)),
+			})
+			appendInboundClient(realityXHSettings, uV6XH, cV6XH.item.ID)
+			if t := primaryRoutes[snis[1]]; t != nil {
+				t.hits = append(t.hits, cV6XH)
+			}
+		}
+		if req.IncludeDirect && req.DirectDomain != "" && xhttpNet == "xhttp" && directXHSettings != nil && xhttpPort > 0 {
+			uV6Dir := labNewUUID()
+			v6DirName := fmt.Sprintf("37-IPv6-Direct-TLS-XHTTP-%d", xhttpPort)
+			cV6Dir := addCfg(DirectLabConfigItem{
+				ID:        "c37-ipv6-direct-xhttp",
+				Name:      v6DirName,
+				Category:  "ipv6",
+				Protocol:  "vless",
+				Transport: "xhttp",
+				Security:  "tls",
+				Port:      xhttpPort,
+				SNI:       req.DirectDomain,
+				Path:      xhttpPath,
+				Recipe:    fmt.Sprintf("3X-UI (IPv6 %s): VLESS · XHTTP · Real TLS · Port %d · SNI/Host %s · Path %s", req.ServerIPv6, xhttpPort, req.DirectDomain, xhttpPath),
+				URI: fmt.Sprintf("vless://%s@%s:%d?type=xhttp&security=tls&sni=%s&host=%s&path=%s&mode=auto&fp=chrome%s#%s",
+					uV6Dir, v6Host, xhttpPort, url.QueryEscape(req.DirectDomain), url.QueryEscape(req.DirectDomain), url.QueryEscape(xhttpPath), allowInsecureParam, url.QueryEscape(v6DirName)),
+				DeployTarget: "3x-ui",
+				DeployJSON: build3XUIInboundJSON(v6DirName, xhttpPort, "vless",
+					map[string]any{"clients": []map[string]any{{"id": uV6Dir}}, "decryption": "none"},
+					map[string]any{
+						"network":       "xhttp",
+						"security":      "tls",
+						"xhttpSettings": map[string]any{"path": xhttpPath, "host": req.DirectDomain, "mode": "auto"},
+						"tlsSettings":   map[string]any{"serverName": req.DirectDomain, "alpn": []string{"h2", "http/1.1"}},
+					}),
+			})
+			appendInboundClient(tlsXHTTPHubSettings, uV6Dir, cV6Dir.item.ID)
+			if tlsXHTTPHubTarget != nil {
+				tlsXHTTPHubTarget.hits = append(tlsXHTTPHubTarget.hits, cV6Dir)
+			}
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// Start isolated Xray process when any Xray inbound was built.
 	var xrayCmd *exec.Cmd
+	var xrayAPIPort int
 	if len(inbounds) > 0 {
+		if ap, aerr := allocLoopbackPort(); aerr == nil && ap > 0 {
+			xrayAPIPort = ap
+		}
+		allInbounds := append([]map[string]any(nil), inbounds...)
+		rules := []map[string]any{
+			{
+				"type":        "field",
+				"ip":          []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7"},
+				"outboundTag": "block",
+			},
+			{
+				"type":        "field",
+				"protocol":    []string{"bittorrent"},
+				"outboundTag": "block",
+			},
+		}
 		xrayCfg := map[string]any{
 			"log": map[string]any{
 				"loglevel": "info",
 				"access":   accessLogPath,
 			},
-			"inbounds": inbounds,
 			"outbounds": []map[string]any{
 				{"tag": "direct", "protocol": "freedom"},
 				{"tag": "block", "protocol": "blackhole"},
 			},
-			"routing": map[string]any{
-				"domainStrategy": "AsIs",
-				"rules": []map[string]any{
-					{
-						"type":        "field",
-						"ip":          []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7"},
-						"outboundTag": "block",
-					},
-					{
-						"type":        "field",
-						"protocol":    []string{"bittorrent"},
-						"outboundTag": "block",
+		}
+		if xrayAPIPort > 0 {
+			allInbounds = append(allInbounds, map[string]any{
+				"tag":      "pb-api-in",
+				"listen":   "127.0.0.1",
+				"port":     xrayAPIPort,
+				"protocol": "dokodemo-door",
+				"settings": map[string]any{"address": "127.0.0.1"},
+			})
+			rules = append([]map[string]any{{
+				"type":        "field",
+				"inboundTag":  []string{"pb-api-in"},
+				"outboundTag": "pb-api",
+			}}, rules...)
+			xrayCfg["stats"] = map[string]any{}
+			xrayCfg["api"] = map[string]any{
+				"tag":      "pb-api",
+				"services": []string{"StatsService"},
+			}
+			xrayCfg["policy"] = map[string]any{
+				"levels": map[string]any{
+					"0": map[string]any{
+						"statsUserUplink":   true,
+						"statsUserDownlink": true,
 					},
 				},
-			},
+				"system": map[string]any{
+					"statsInboundUplink":   true,
+					"statsInboundDownlink": true,
+				},
+			}
+		}
+		xrayCfg["inbounds"] = allInbounds
+		xrayCfg["routing"] = map[string]any{
+			"domainStrategy": "AsIs",
+			"rules":          rules,
 		}
 		xrayCfgPath := filepath.Join(workDir, "xray.json")
 		cfgBytes, err := json.MarshalIndent(xrayCfg, "", "  ")
@@ -2234,6 +2552,8 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	var singboxVer string
 	var singboxLogPath string
 	var hopRange *labPortHopRange
+	var sbCounters *sbByteCounters
+	var sbAPIAddr, sbAPISecret string
 	if req.IncludeNextGen {
 		sbBin, sbVer, sbErr := labSingBoxEnsure(ctx, confDir)
 		if sbErr != nil {
@@ -2265,8 +2585,14 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 			if sbBin != "" {
 				singboxLogPath = filepath.Join(workDir, "singbox.log")
 				_ = os.WriteFile(singboxLogPath, nil, 0o600)
+				sbAPIPort, _ := allocLoopbackPort()
+				if sbAPIPort > 0 {
+					sbAPISecret = labRandHex(12)
+					sbAPIAddr = fmt.Sprintf("127.0.0.1:%d", sbAPIPort)
+				}
 				sbJSON, sbTCP, sbUDP, sbHop, berr := buildLabSingBoxConfig(
-					sbVer, singboxLogPath, sbCertFile, sbKeyFile, sbSNI, sbConnect, sbInsecure, usedPorts, addCfg,
+					sbVer, singboxLogPath, sbCertFile, sbKeyFile, sbSNI, sbConnect,
+					req.ServerIPv6, req.IncludeIPv6, sbInsecure, sbAPIPort, sbAPISecret, usedPorts, addCfg,
 				)
 				if berr != nil {
 					if len(inbounds) == 0 {
@@ -2294,6 +2620,10 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 						openedPorts = append(openedPorts, sbTCP...)
 						openedUDPPorts = append(openedUDPPorts, sbUDP...)
 						hopRange = sbHop
+						if sbAPIAddr != "" && !labSingBoxMocked {
+							sbCounters = newSBByteCounters()
+							go sbCounters.run(ctx, sbAPIAddr, sbAPISecret)
+						}
 					}
 				}
 			}
@@ -2372,6 +2702,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		xrayPath:        xrayBin,
 		xrayVersion:     xrayVer,
 		singboxVersion:  singboxVer,
+		serverIPv6:      req.ServerIPv6,
+		xrayAPIPort:     xrayAPIPort,
+		sbCounters:      sbCounters,
 		httpsPort:       httpsPort,
 		httpPort:        plainHTTPPort,
 		openPorts:       openedPorts,
@@ -2404,7 +2737,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		Handler:           inst.guestHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       20 * time.Second,
-		WriteTimeout:      20 * time.Second,
+		WriteTimeout:      90 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
 	inst.guestSrv = guestSrv
@@ -2463,6 +2796,49 @@ func StopDirectLab() bool {
 		return false
 	}
 	return stopDirectLabInstance(inst)
+}
+
+// ExtendDirectLab pushes back the active lab's self-destruct timer without
+// restarting Xray/sing-box or recreating temporary SSL certs / DNS records.
+func ExtendDirectLab(sessionID string, addSeconds int) (DirectLabStatus, error) {
+	directLabMu.Lock()
+	inst := activeLab
+	directLabMu.Unlock()
+	if inst == nil {
+		return DirectLabStatus{Active: false}, errors.New("no active Direct Config Lab session on this server")
+	}
+	if addSeconds < 60 {
+		addSeconds = 60
+	}
+	if addSeconds > 43200 {
+		addSeconds = 43200
+	}
+	inst.mu.Lock()
+	if inst.stopped {
+		inst.mu.Unlock()
+		return DirectLabStatus{Active: false}, errors.New("Direct Config Lab session already stopped")
+	}
+	if sessionID != "" && inst.sessionID != sessionID {
+		inst.mu.Unlock()
+		return DirectLabStatus{Active: false}, errors.New("session ID does not match active Direct Config Lab")
+	}
+	now := time.Now().UTC()
+	base := inst.expiresAt
+	if base.Before(now) {
+		base = now
+	}
+	nextExp := base.Add(time.Duration(addSeconds) * time.Second)
+	maxExp := now.Add(24 * time.Hour)
+	if nextExp.After(maxExp) {
+		nextExp = maxExp
+	}
+	inst.expiresAt = nextExp
+	if inst.timer != nil {
+		inst.timer.Reset(time.Until(nextExp))
+	}
+	inst.mu.Unlock()
+	log.Printf("[direct-lab] extended session %s by +%ds (new expiry %s)", inst.sessionID, addSeconds, nextExp.Format(time.RFC3339))
+	return inst.snapshot(), nil
 }
 
 func stopDirectLabInstance(inst *directLabInstance) bool {
@@ -2654,8 +3030,14 @@ func (inst *directLabInstance) parseAccessLogLocked() map[string]labLogStat {
 						}
 					}
 				}
-				if ip != "" && !slices.Contains(cur.ips, ip) && len(cur.ips) < 32 {
-					cur.ips = append(cur.ips, ip)
+				if ip != "" {
+					if !slices.Contains(cur.ips, ip) && len(cur.ips) < 32 {
+						cur.ips = append(cur.ips, ip)
+					}
+					if cur.hitsByIP == nil {
+						cur.hitsByIP = map[string]int64{}
+					}
+					cur.hitsByIP[ip]++
 				}
 			}
 			if len(line) >= 19 {
@@ -2668,6 +3050,92 @@ func (inst *directLabInstance) parseAccessLogLocked() map[string]labLogStat {
 	return out
 }
 
+const labSustainedBytesThreshold int64 = 512 * 1024
+
+// queryXrayStatsLocked fetches cumulative per-user and per-inbound uplink/downlink
+// byte counters from the isolated Xray StatsService (cached for 2 seconds).
+func (inst *directLabInstance) queryXrayStatsLocked() (map[string]int64, map[string]int64) {
+	if inst.xrayAPIPort <= 0 || inst.xrayPath == "" || inst.xrayCmd == nil {
+		return inst.xrayStatsUp, inst.xrayStatsDn
+	}
+	directLabMu.Lock()
+	mocked := labXrayMocked
+	directLabMu.Unlock()
+	if mocked {
+		return inst.xrayStatsUp, inst.xrayStatsDn
+	}
+	if time.Since(inst.xrayStatsAt) < 2*time.Second && inst.xrayStatsUp != nil {
+		return inst.xrayStatsUp, inst.xrayStatsDn
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, inst.xrayPath, "api", "statsquery",
+		fmt.Sprintf("--server=127.0.0.1:%d", inst.xrayAPIPort)).Output()
+	if err != nil {
+		return inst.xrayStatsUp, inst.xrayStatsDn
+	}
+	up, dn := parseXrayStatsQueryJSON(out)
+	inst.xrayStatsAt = time.Now()
+	inst.xrayStatsUp = up
+	inst.xrayStatsDn = dn
+	return up, dn
+}
+
+// parseXrayStatsQueryJSON decodes the JSON output of `xray api statsquery` into
+// per-config-ID uplink & downlink byte maps (preferring user>>> metrics, with
+// inbound>>> fallback for single-user inbounds like Shadowsocks).
+func parseXrayStatsQueryJSON(raw []byte) (up map[string]int64, dn map[string]int64) {
+	up = map[string]int64{}
+	dn = map[string]int64{}
+	var payload struct {
+		Stat []struct {
+			Name  string          `json:"name"`
+			Value json.RawMessage `json:"value"`
+		} `json:"stat"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return up, dn
+	}
+	inbUp := map[string]int64{}
+	inbDn := map[string]int64{}
+	for _, s := range payload.Stat {
+		parts := strings.Split(s.Name, ">>>")
+		if len(parts) != 4 || parts[2] != "traffic" {
+			continue
+		}
+		valStr := strings.Trim(strings.TrimSpace(string(s.Value)), `"`)
+		n, err := strconv.ParseInt(valStr, 10, 64)
+		if err != nil || n <= 0 {
+			continue
+		}
+		switch parts[0] {
+		case "user":
+			if parts[3] == "uplink" {
+				up[parts[1]] = n
+			} else if parts[3] == "downlink" {
+				dn[parts[1]] = n
+			}
+		case "inbound":
+			if parts[3] == "uplink" {
+				inbUp[parts[1]] = n
+			} else if parts[3] == "downlink" {
+				inbDn[parts[1]] = n
+			}
+		}
+	}
+	for id, n := range inbUp {
+		if up[id] == 0 {
+			up[id] = n
+		}
+	}
+	for id, n := range inbDn {
+		if dn[id] == 0 {
+			dn[id] = n
+		}
+	}
+	return up, dn
+}
+
 func (inst *directLabInstance) snapshot() DirectLabStatus {
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
@@ -2675,6 +3143,7 @@ func (inst *directLabInstance) snapshot() DirectLabStatus {
 		return DirectLabStatus{Active: false}
 	}
 	logStats := inst.parseAccessLogLocked()
+	xrUp, xrDn := inst.queryXrayStatsLocked()
 
 	// Determine which shared-SNI route groups already have a working sibling so
 	// untested configs sharing that same SNI don't falsely show "Handshake Only".
@@ -2704,7 +3173,28 @@ func (inst *directLabInstance) snapshot() DirectLabStatus {
 		if ls, ok := logStats[it.ID]; ok {
 			it.TrafficHits = ls.hits
 			it.UniqueIPs = ls.ips
+			if len(ls.hitsByIP) > 0 {
+				cp := make(map[string]int64, len(ls.hitsByIP))
+				for k, v := range ls.hitsByIP {
+					cp[k] = v
+				}
+				it.HitsByIP = cp
+			}
 			it.LastHit = ls.lastHit
+		}
+		if xrUp != nil {
+			it.BytesUp += xrUp[it.ID]
+		}
+		if xrDn != nil {
+			it.BytesDown += xrDn[it.ID]
+		}
+		if inst.sbCounters != nil {
+			su, sd := inst.sbCounters.totals(it.ID)
+			it.BytesUp += su
+			it.BytesDown += sd
+		}
+		if it.BytesUp+it.BytesDown >= labSustainedBytesThreshold {
+			it.Sustained = true
 		}
 		switch {
 		case it.TrafficHits > 0:
@@ -2734,6 +3224,7 @@ func (inst *directLabInstance) snapshot() DirectLabStatus {
 		XrayPath:       inst.xrayPath,
 		XrayVersion:    inst.xrayVersion,
 		SingBoxVersion: inst.singboxVersion,
+		ServerIPv6:     inst.serverIPv6,
 		HTTPSPort:      inst.httpsPort,
 		HTTPPort:       inst.httpPort,
 		OpenPorts:      append([]int(nil), inst.openPorts...),
@@ -2831,6 +3322,12 @@ func (inst *directLabInstance) guestHandler() http.Handler {
 			return
 		}
 
+		// 5 MiB anti-throttling / sustained-traffic check: GET /lab/<token>/speedtest
+		if r.URL.Path == prefix+"/speedtest" {
+			ServeDirectLabSpeedTest(w, r)
+			return
+		}
+
 		// Optional tester label submission: POST /lab/<token>/tag
 		if r.URL.Path == prefix+"/tag" && r.Method == http.MethodPost {
 			_ = r.ParseForm()
@@ -2866,6 +3363,41 @@ func buildRequestSubURL(r *http.Request, guestToken string) string {
 	return "https://" + host + "/lab/" + guestToken + "/sub"
 }
 
+// ServeDirectLabSpeedTest streams a 5 MiB incompressible test payload so a
+// connected tester can verify their ISP does not throttle or RST a working
+// protocol after the initial handshake / tiny 204 probe.
+func ServeDirectLabSpeedTest(w http.ResponseWriter, r *http.Request) {
+	const totalBytes = 5 * 1024 * 1024
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="lab-5mb-check.bin"`)
+	w.Header().Set("Content-Length", strconv.Itoa(totalBytes))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	chunk := make([]byte, 64*1024)
+	var state uint64 = 0x9e3779b97f4a7c15
+	for i := range chunk {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		chunk[i] = byte(state)
+	}
+	rem := totalBytes
+	for rem > 0 {
+		n := len(chunk)
+		if rem < n {
+			n = rem
+		}
+		if _, err := w.Write(chunk[:n]); err != nil {
+			return
+		}
+		rem -= n
+	}
+}
+
 // RenderGuestLabPage renders a clean, zero-login, CSP-safe (zero inline script!)
 // mobile-friendly guest network test page usable on both the Foreign decoy
 // domain and the Panel fallback route.
@@ -2876,13 +3408,25 @@ func RenderGuestLabPage(w http.ResponseWriter, snap DirectLabStatus, subURL, cli
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 
 	working := 0
+	sustained := 0
 	fragCount := 0
+	var myWorked []string
 	for _, c := range snap.Configs {
 		if c.Status == "working" {
 			working++
 		}
+		if c.Sustained {
+			sustained++
+		}
 		if c.Category == "tls-fragment" {
 			fragCount++
+		}
+		if clientIP != "" && (c.HitsByIP[clientIP] > 0 || slices.Contains(c.UniqueIPs, clientIP)) {
+			tag := c.Name
+			if c.Sustained {
+				tag += " (Sustained)"
+			}
+			myWorked = append(myWorked, tag)
 		}
 	}
 	remMin := (snap.RemainingSec + 59) / 60
@@ -2894,6 +3438,19 @@ func RenderGuestLabPage(w http.ResponseWriter, snap DirectLabStatus, subURL, cli
 	v2rayNGDeep := "v2rayng://install-config?url=" + url.QueryEscape(subURL)
 	hiddifyDeep := "hiddify://import/" + subURL
 	streisandDeep := "streisand://import/" + subURL
+
+	myProgressCard := ""
+	if len(myWorked) > 0 {
+		var pills strings.Builder
+		for _, name := range myWorked {
+			fmt.Fprintf(&pills, `<span class="pill ok">&#10003; %s</span>`, html.EscapeString(name))
+		}
+		myProgressCard = fmt.Sprintf(`
+  <div class="card">
+    <h2>Verified Working From Your IP (%d)</h2>
+    <div class="meta">%s</div>
+  </div>`, len(myWorked), pills.String())
+	}
 
 	fragCard := ""
 	if fragCount > 0 || snap.FragSubURL != "" {
@@ -2956,10 +3513,11 @@ ol{margin:0;padding-left:20px;color:var(--muted);font-size:.9rem}li{margin:4px 0
       <span class="pill">Your IP: %s</span>
       <span class="pill">%d configs ready</span>
       <span class="pill ok">%d verified working</span>
+      <span class="pill ok">%d sustained (&gt;512 KB)</span>
       <span class="pill">Expires in ~%d min</span>
     </div>
   </div>
-
+%s
   <div class="card">
     <h2>Step 1 — Tag Your City &amp; ISP (Optional)</h2>
     %s
@@ -2980,24 +3538,36 @@ ol{margin:0;padding-left:20px;color:var(--muted);font-size:.9rem}li{margin:4px 0
       <a class="btn" href="%s">Refresh Status</a>
     </div>
   </div>
+
+  <div class="card">
+    <h2>Step 3 — Anti-Throttling Check (5 MB Download)</h2>
+    <p>Some ISPs allow a tiny ping but throttle or drop a protocol after 1–2 MB. Connect to a working config, then tap below to prove sustained throughput:</p>
+    <div class="btns">
+      <a class="btn primary" href="%s/speedtest">Download 5 MB Test File</a>
+    </div>
+  </div>
 %s
   <div class="card">
     <h2>How to Test (30 Seconds)</h2>
     <ol>
       <li>Turn your existing VPN <strong>OFF</strong> (use your real ISP / mobile data).</li>
       <li>Import the subscription link above (or scan the QR code) in <strong>Hiddify</strong> (supports all configs including Hysteria2/TUIC/AnyTLS), <strong>v2rayNG</strong>, <strong>Streisand</strong>, <strong>V2Box</strong>, or <strong>v2rayN</strong>.</li>
-      <li>Tap <strong>Update Subscription</strong>, then run <strong>Real Delay / Test All Configs</strong> (and optionally Speed Test on the fastest 2–3).</li>
+      <li>Tap <strong>Update Subscription</strong>, then run <strong>Real Delay / Test All Configs</strong>.</li>
+      <li><strong>v2rayNG UDP tip:</strong> mKCP/UDP configs often show <code>-1</code> in batch Real Delay because v2rayNG runs a TCP pre-check — tap <strong>Connect</strong> directly and check the bottom bar (or run Step 3 above).</li>
       <li>Results appear automatically on the administrator's dashboard — no screenshots needed!</li>
     </ol>
   </div>
 </div>
 </body>
 </html>`,
-		escIP, len(snap.Configs), working, remMin,
+		escIP, len(snap.Configs), working, sustained, remMin,
+		myProgressCard,
 		savedBanner, html.EscapeString(basePrefix),
 		html.EscapeString(basePrefix), escSub,
 		html.EscapeString(v2rayNGDeep), html.EscapeString(hiddifyDeep), html.EscapeString(streisandDeep),
-		html.EscapeString(basePrefix), fragCard)
+		html.EscapeString(basePrefix),
+		html.EscapeString(basePrefix),
+		fragCard)
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, b.String())
 }
