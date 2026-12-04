@@ -940,8 +940,8 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 	if req.TTLSeconds < 300 {
 		req.TTLSeconds = 300
 	}
-	if req.TTLSeconds > 86400 {
-		req.TTLSeconds = 86400
+	if req.TTLSeconds > 604800 {
+		req.TTLSeconds = 604800
 	}
 	if !req.IncludeReality && !req.IncludeDirect && !req.IncludeCDN && !req.IncludePlain && !req.IncludeUDP && !req.IncludeFragment && !req.IncludeNextGen {
 		req.IncludeReality = true
@@ -2863,8 +2863,8 @@ func ExtendDirectLab(sessionID string, addSeconds int) (DirectLabStatus, error) 
 	if addSeconds < 60 {
 		addSeconds = 60
 	}
-	if addSeconds > 43200 {
-		addSeconds = 43200
+	if addSeconds > 259200 {
+		addSeconds = 259200
 	}
 	inst.mu.Lock()
 	if inst.stopped {
@@ -2881,7 +2881,7 @@ func ExtendDirectLab(sessionID string, addSeconds int) (DirectLabStatus, error) 
 		base = now
 	}
 	nextExp := base.Add(time.Duration(addSeconds) * time.Second)
-	maxExp := now.Add(24 * time.Hour)
+	maxExp := now.Add(7 * 24 * time.Hour)
 	if nextExp.After(maxExp) {
 		nextExp = maxExp
 	}
@@ -3613,6 +3613,24 @@ func RenderGuestLabPage(w http.ResponseWriter, snap DirectLabStatus, subURL, cli
 	if remMin < 1 {
 		remMin = 1
 	}
+	remLabel := fmt.Sprintf("%d min", remMin)
+	if remMin >= 1440 {
+		d := remMin / 1440
+		h := (remMin % 1440) / 60
+		if h > 0 {
+			remLabel = fmt.Sprintf("%dd %dh", d, h)
+		} else {
+			remLabel = fmt.Sprintf("%dd", d)
+		}
+	} else if remMin >= 60 {
+		h := remMin / 60
+		m := remMin % 60
+		if m > 0 {
+			remLabel = fmt.Sprintf("%dh %dm", h, m)
+		} else {
+			remLabel = fmt.Sprintf("%dh", h)
+		}
+	}
 	escSub := html.EscapeString(subURL)
 	escIP := html.EscapeString(canonClientIP)
 	myNetPill := ""
@@ -3713,7 +3731,7 @@ ol{margin:0;padding-left:20px;color:var(--muted);font-size:.9rem}li{margin:4px 0
       <span class="pill">%d configs ready</span>
       <span class="pill ok">%d verified working</span>
       <span class="pill ok">%d sustained (&gt;512 KB)</span>
-      <span class="pill">Expires in ~%d min</span>
+      <span class="pill">Expires in ~%s</span>
     </div>
   </div>
 %s
@@ -3759,7 +3777,7 @@ ol{margin:0;padding-left:20px;color:var(--muted);font-size:.9rem}li{margin:4px 0
 </div>
 </body>
 </html>`,
-		escIP, myNetPill, len(snap.Configs), working, sustained, remMin,
+		escIP, myNetPill, len(snap.Configs), working, sustained, html.EscapeString(remLabel),
 		myProgressCard,
 		savedBanner, html.EscapeString(basePrefix),
 		html.EscapeString(basePrefix), escSub,

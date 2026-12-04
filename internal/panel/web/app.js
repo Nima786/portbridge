@@ -8508,9 +8508,11 @@
   function dlabFormatRemain(sec) {
     const s = Math.max(0, Number(sec) || 0);
     if (s <= 0) return 'Expiring now';
-    const h = Math.floor(s / 3600);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
     const m = Math.ceil((s % 3600) / 60);
-    if (h > 0) return `${h}h ${m}m left`;
+    if (d > 0) return h > 0 ? `${d}d ${h}h left` : `${d}d left`;
+    if (h > 0) return m > 0 && m < 60 ? `${h}h ${m}m left` : `${h}h left`;
     return `${m}m left`;
   }
 
@@ -9520,8 +9522,49 @@
     $('dlab-clean-cf').value = '';
 
     syncDlabDomainInputs();
+    syncDlabTTLInput(false);
     openDialog($('dlab-dialog'));
     probeSelectedDlabServer();
+  }
+
+  function resolveDlabTTLMinutes() {
+    const sel = $('dlab-ttl');
+    if (!sel) return 60;
+    if (sel.value !== 'custom') return Number(sel.value || 60);
+    const rawVal = Number($('dlab-ttl-custom-val') ? $('dlab-ttl-custom-val').value : 0);
+    const unit = Number($('dlab-ttl-custom-unit') ? $('dlab-ttl-custom-unit').value : 1);
+    if (!Number.isFinite(rawVal) || rawVal <= 0 || !Number.isFinite(unit) || unit <= 0) return 0;
+    return Math.round(rawVal * unit);
+  }
+
+  function syncDlabTTLInput(focusInput) {
+    const sel = $('dlab-ttl');
+    const wrap = $('dlab-ttl-custom-wrap');
+    const valEl = $('dlab-ttl-custom-val');
+    const unitEl = $('dlab-ttl-custom-unit');
+    const hint = $('dlab-ttl-custom-hint');
+    if (!sel || !wrap) return;
+    const isCustom = sel.value === 'custom';
+    wrap.hidden = !isCustom;
+    if (hint) hint.hidden = !isCustom;
+    if (!isCustom) return;
+    const unit = Number(unitEl ? unitEl.value : 1) || 1;
+    if (valEl) {
+      valEl.min = unit === 1 ? '5' : '1';
+      valEl.max = String(Math.floor(10080 / unit));
+    }
+    const totalMin = resolveDlabTTLMinutes();
+    if (hint) {
+      if (totalMin >= 5 && totalMin <= 10080) {
+        hint.textContent = `Auto-wipes after ${dlabFormatRemain(totalMin * 60).replace(/ left$/, '')} (${totalMin} min). Range: 5 min – 7 days.`;
+      } else {
+        hint.textContent = 'Enter a duration between 5 minutes and 7 days (10080 minutes).';
+      }
+    }
+    if (focusInput && valEl) {
+      valEl.focus();
+      valEl.select();
+    }
   }
 
   if ($('dlab-new-btn')) $('dlab-new-btn').addEventListener('click', openStartDirectLabDialog);
@@ -9544,6 +9587,24 @@
     });
   }
   if ($('dlab-server')) $('dlab-server').addEventListener('change', probeSelectedDlabServer);
+  if ($('dlab-ttl')) $('dlab-ttl').addEventListener('change', () => syncDlabTTLInput(true));
+  if ($('dlab-ttl-custom-unit')) {
+    $('dlab-ttl-custom-unit').addEventListener('change', () => {
+      const valEl = $('dlab-ttl-custom-val');
+      const unit = Number($('dlab-ttl-custom-unit').value || 1) || 1;
+      if (valEl) {
+        const cur = Number(valEl.value || 0);
+        const maxForUnit = Math.floor(10080 / unit);
+        if (!Number.isFinite(cur) || cur <= 0 || cur > maxForUnit) {
+          valEl.value = unit === 1440 ? '2' : (unit === 60 ? '3' : '90');
+        } else if (unit === 1 && cur < 5) {
+          valEl.value = '15';
+        }
+      }
+      syncDlabTTLInput(false);
+    });
+  }
+  if ($('dlab-ttl-custom-val')) $('dlab-ttl-custom-val').addEventListener('input', () => syncDlabTTLInput(false));
   for (const id of ['dlab-inc-reality', 'dlab-inc-direct', 'dlab-inc-cdn', 'dlab-inc-plain', 'dlab-inc-udp', 'dlab-inc-fragment', 'dlab-inc-nextgen', 'dlab-inc-ipv6', 'dlab-cf-zone']) {
     if ($(id)) $(id).addEventListener('change', syncDlabDomainInputs);
   }
@@ -9617,7 +9678,14 @@
       err.textContent = '';
 
       const srvID = $('dlab-server').value;
-      const ttlMin = Number($('dlab-ttl').value || 60);
+      const ttlMin = resolveDlabTTLMinutes();
+      if (!Number.isFinite(ttlMin) || ttlMin < 5 || ttlMin > 10080) {
+        err.textContent = 'Expiration duration must be between 5 minutes and 7 days (10080 minutes).';
+        if ($('dlab-ttl') && $('dlab-ttl').value === 'custom' && $('dlab-ttl-custom-val')) {
+          $('dlab-ttl-custom-val').focus();
+        }
+        return;
+      }
       const selZone = $('dlab-cf-zone').value || '';
       const zone = dlabZonesCache.find((z) => `${z.account_id}|${z.id}` === selZone) || null;
       const incReality = $('dlab-inc-reality').checked;

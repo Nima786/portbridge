@@ -318,8 +318,8 @@ func (p *Panel) handleStartDirectLab(w http.ResponseWriter, r *http.Request, _ a
 	if req.TTLMinutes <= 0 {
 		req.TTLMinutes = 60
 	}
-	if req.TTLMinutes < 5 || req.TTLMinutes > 1440 {
-		writeErr(w, http.StatusBadRequest, "Expiration time must be between 5 minutes and 24 hours (1440 minutes).")
+	if req.TTLMinutes < 5 || req.TTLMinutes > 10080 {
+		writeErr(w, http.StatusBadRequest, "Expiration time must be between 5 minutes and 7 days (10080 minutes).")
 		return
 	}
 
@@ -700,8 +700,8 @@ func (p *Panel) handleExtendDirectLab(w http.ResponseWriter, r *http.Request, _ 
 	if req.AddMinutes <= 0 {
 		req.AddMinutes = 30
 	}
-	if req.AddMinutes < 5 || req.AddMinutes > 720 {
-		writeErr(w, http.StatusBadRequest, "Extension must be between 5 and 720 minutes.")
+	if req.AddMinutes < 5 || req.AddMinutes > 4320 {
+		writeErr(w, http.StatusBadRequest, "Extension must be between 5 minutes and 3 days (4320 minutes).")
 		return
 	}
 	var target DirectLabSession

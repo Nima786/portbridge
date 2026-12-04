@@ -4480,6 +4480,16 @@ button.act-ctrl-btn {
   margin-top: .22rem;
   font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
 }
+.dlab-ttl-custom {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .45rem;
+  margin-top: .45rem;
+}
+.dlab-ttl-custom select {
+  width: auto;
+  min-width: 6.8rem;
+}
 .dlab-filter-bar {
   display: flex;
   align-items: center;
