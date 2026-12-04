@@ -8547,37 +8547,174 @@
     }
   }
 
+  function dlabCountryFlag(cc) {
+    const s = String(cc || '').trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(s)) return '';
+    return String.fromCodePoint(0x1F1E6 + s.charCodeAt(0) - 65, 0x1F1E6 + s.charCodeAt(1) - 65);
+  }
+
+  function dlabShortIP(ip) {
+    const s = String(ip || '');
+    if (!s.includes(':') || s.length <= 20) return s;
+    const parts = s.split(':').filter(Boolean);
+    if (parts.length <= 3) return s;
+    return `${parts[0]}:${parts[1]}:…:${parts[parts.length - 1]}`;
+  }
+
+  function dlabTesterLocation(t) {
+    if (!t) return '';
+    if (t.city && t.countryCode) return `${t.city}, ${t.countryCode}`;
+    return t.city || t.country || t.countryCode || '';
+  }
+
   function dlabBuildTesters(visitors, cfgs) {
     const byIP = new Map();
+    const cdnIPs = [];
+    let cdnSubFetches = 0;
+
+    const addCDN = (ip, subFetches) => {
+      if (ip && !cdnIPs.includes(ip)) cdnIPs.push(ip);
+      cdnSubFetches += Number(subFetches) || 0;
+    };
+
     for (const v of (visitors || [])) {
       if (!v || !v.ip) continue;
-      byIP.set(v.ip, { ip: v.ip, label: v.label || '', subFetches: v.sub_fetches || 0 });
+      if (v.is_cdn) {
+        addCDN(v.ip, v.sub_fetches);
+        continue;
+      }
+      byIP.set(v.ip, {
+        key: v.ip,
+        ip: v.ip,
+        ips: [v.ip],
+        label: v.label || '',
+        isp: v.isp || '',
+        asn: v.asn || '',
+        city: v.city || '',
+        country: v.country || '',
+        countryCode: v.country_code || '',
+        isCDN: false,
+        subFetches: Number(v.sub_fetches) || 0,
+      });
     }
+    const cdnSet = new Set(cdnIPs);
     for (const c of (cfgs || [])) {
       const hitMap = c.hits_by_ip || {};
       for (const ip of Object.keys(hitMap)) {
-        if (ip && !byIP.has(ip)) byIP.set(ip, { ip, label: '', subFetches: 0 });
+        if (!ip || cdnSet.has(ip) || byIP.has(ip)) continue;
+        byIP.set(ip, { key: ip, ip, ips: [ip], label: '', isp: '', asn: '', city: '', country: '', countryCode: '', isCDN: false, subFetches: 0 });
       }
       for (const ip of (c.unique_ips || [])) {
-        if (ip && !byIP.has(ip)) byIP.set(ip, { ip, label: '', subFetches: 0 });
+        if (!ip || cdnSet.has(ip) || byIP.has(ip)) continue;
+        byIP.set(ip, { key: ip, ip, ips: [ip], label: '', isp: '', asn: '', city: '', country: '', countryCode: '', isCDN: false, subFetches: 0 });
       }
     }
-    return [...byIP.values()];
-  }
-
-  function dlabTesterDisplay(t) {
-    return t.label ? `${t.label} (${t.ip})` : t.ip;
+    const list = [...byIP.values()];
+    if (cdnIPs.length) {
+      list.push({
+        key: '__cdn__',
+        ip: '__cdn__',
+        ips: cdnIPs,
+        label: '',
+        isp: 'Cloudflare CDN Proxy',
+        asn: 'AS13335',
+        city: '',
+        country: '',
+        countryCode: '',
+        isCDN: true,
+        subFetches: cdnSubFetches,
+      });
+    }
+    return list;
   }
 
   function dlabTesterShort(t) {
-    return t.label || t.ip;
+    if (!t) return '';
+    if (t.isCDN) return 'Cloudflare CDN';
+    const flag = dlabCountryFlag(t.countryCode);
+    const prefix = flag ? `${flag} ` : '';
+    if (t.label) return `${prefix}${t.label}`;
+    if (t.isp) {
+      return t.city ? `${prefix}${t.isp} (${t.city})` : `${prefix}${t.isp}`;
+    }
+    return `${prefix}${dlabShortIP(t.ip)}`;
   }
 
-  function dlabHitsForTester(c, ip) {
-    if (!ip || ip === 'all') return Number(c.traffic_hits) || 0;
-    if (c.hits_by_ip && typeof c.hits_by_ip[ip] === 'number') return c.hits_by_ip[ip];
-    if (Array.isArray(c.unique_ips) && c.unique_ips.includes(ip)) return 1;
-    return 0;
+  function dlabTesterDisplay(t) {
+    if (!t) return '';
+    if (t.isCDN) {
+      return `Cloudflare CDN Proxy (${plural(t.ips.length, 'edge IP')})`;
+    }
+    const flag = dlabCountryFlag(t.countryCode);
+    const prefix = flag ? `${flag} ` : '';
+    const loc = dlabTesterLocation(t);
+    const main = t.label
+      ? (t.isp ? `${t.label} · ${t.isp}` : t.label)
+      : (t.isp || '');
+    if (main) {
+      return `${prefix}${main}${loc ? ` · ${loc}` : ''} (${dlabShortIP(t.ip)})`;
+    }
+    return `${prefix}${dlabShortIP(t.ip)}${loc ? ` · ${loc}` : ''}`;
+  }
+
+  function dlabTesterTooltip(t) {
+    if (!t) return '';
+    if (t.isCDN) {
+      return `Cloudflare CDN edge proxy IPs (${t.ips.join(', ')}). Click to filter hits via Cloudflare proxy.`;
+    }
+    const parts = [t.ip];
+    if (t.isp) parts.push(t.isp);
+    if (t.asn) parts.push(t.asn);
+    const loc = dlabTesterLocation(t);
+    if (loc) parts.push(loc);
+    if (t.label) parts.push(`Tag: ${t.label}`);
+    return parts.join(' · ') + ' — Click to filter';
+  }
+
+  function dlabTesterByKey(testers, key) {
+    if (!key || key === 'all') return null;
+    return (testers || []).find((t) => t.key === key || t.ip === key) || null;
+  }
+
+  function dlabHitsForTester(c, testerOrKey) {
+    if (!testerOrKey || testerOrKey === 'all') return Number(c.traffic_hits) || 0;
+    const ips = (typeof testerOrKey === 'object' && Array.isArray(testerOrKey.ips))
+      ? testerOrKey.ips
+      : [String(testerOrKey)];
+    let total = 0;
+    for (const ip of ips) {
+      if (c.hits_by_ip && typeof c.hits_by_ip[ip] === 'number') {
+        total += c.hits_by_ip[ip];
+      } else if (Array.isArray(c.unique_ips) && c.unique_ips.includes(ip)) {
+        total += 1;
+      }
+    }
+    return total;
+  }
+
+  function dlabIPMapFromTesters(testers) {
+    const m = new Map();
+    for (const t of (testers || [])) {
+      const shortLbl = dlabTesterShort(t);
+      for (const ip of (t.ips || [t.ip])) {
+        if (ip) m.set(ip, shortLbl);
+      }
+    }
+    return m;
+  }
+
+  function dlabConfigIPLabels(c, labelByIP) {
+    const ips = Object.keys(c.hits_by_ip || {}).length ? Object.keys(c.hits_by_ip) : (c.unique_ips || []);
+    const seen = new Set();
+    const out = [];
+    for (const ip of ips) {
+      const lbl = labelByIP.get(ip) || dlabShortIP(ip);
+      if (lbl && !seen.has(lbl)) {
+        seen.add(lbl);
+        out.push(lbl);
+      }
+    }
+    return { ips, labels: out.slice(0, 3) };
   }
 
   function dlabBuildMarkdownSummary(meta, cfgs, visitors) {
@@ -8601,8 +8738,8 @@
         const tot = (Number(c.bytes_up) || 0) + (Number(c.bytes_down) || 0);
         const bw = tot > 0 ? ` · ${dlabFormatBytes(tot)}${c.sustained ? ' Sustained' : ' Ping'}` : '';
         const ispNames = testers
-          .filter((t) => dlabHitsForTester(c, t.ip) > 0)
-          .map((t) => `${dlabTesterShort(t)}:${dlabHitsForTester(c, t.ip)}`);
+          .filter((t) => dlabHitsForTester(c, t) > 0)
+          .map((t) => `${dlabTesterShort(t)}:${dlabHitsForTester(c, t)}`);
         const ispStr = ispNames.length ? ` [${ispNames.join(', ')}]` : '';
         lines.push(`- **${c.name}** (${dlabCategoryLabel(c.category)} · :${c.port}) — ${c.traffic_hits || 0} hits${bw}${ispStr}`);
         if (c.recipe) lines.push(`  - ${c.recipe}`);
@@ -8611,7 +8748,7 @@
     if (testers.length > 1) {
       lines.push('', '## Per-ISP Winners');
       for (const t of testers) {
-        const won = working.filter((c) => dlabHitsForTester(c, t.ip) > 0).map((c) => c.name);
+        const won = working.filter((c) => dlabHitsForTester(c, t) > 0).map((c) => c.name);
         lines.push(`- **${dlabTesterDisplay(t)}**: ${won.length ? won.join(', ') : 'none'}`);
       }
     }
@@ -8828,7 +8965,7 @@
       const allCfgs = (live && Array.isArray(live.configs)) ? live.configs.slice() : [];
       const visitors = (live && Array.isArray(live.visitors)) ? live.visitors : [];
       const testers = dlabBuildTesters(visitors, allCfgs);
-      const labelByIP = new Map(testers.map((t) => [t.ip, t.label || t.ip]));
+      const labelByIP = dlabIPMapFromTesters(testers);
       const remSec = live && typeof live.remaining_sec === 'number'
         ? live.remaining_sec
         : Math.max(0, Math.round((Date.parse(s.expires_at) - Date.now()) / 1000));
@@ -8837,15 +8974,16 @@
         dlabCardState[s.id] = { tester: 'all', filter: 'all', view: 'list' };
       }
       const ui = dlabCardState[s.id];
-      if (ui.tester !== 'all' && !testers.some((t) => t.ip === ui.tester)) {
+      if (ui.tester !== 'all' && !dlabTesterByKey(testers, ui.tester)) {
         ui.tester = 'all';
       }
+      const activeTester = ui.tester === 'all' ? null : dlabTesterByKey(testers, ui.tester);
 
       const statusRank = { working: 0, handshake_only: 1, untested: 2 };
       allCfgs.sort((a, b) => {
-        if (ui.tester !== 'all') {
-          const ha = dlabHitsForTester(a, ui.tester);
-          const hb = dlabHitsForTester(b, ui.tester);
+        if (activeTester) {
+          const ha = dlabHitsForTester(a, activeTester);
+          const hb = dlabHitsForTester(b, activeTester);
           if ((ha > 0) !== (hb > 0)) return ha > 0 ? -1 : 1;
           if (ha !== hb) return hb - ha;
         }
@@ -8856,16 +8994,16 @@
         return (b.traffic_hits || 0) - (a.traffic_hits || 0);
       });
 
-      const nWork = allCfgs.filter((c) => ui.tester !== 'all' ? dlabHitsForTester(c, ui.tester) > 0 : c.status === 'working').length;
+      const nWork = allCfgs.filter((c) => activeTester ? dlabHitsForTester(c, activeTester) > 0 : c.status === 'working').length;
       const nSust = allCfgs.filter((c) => c.sustained).length;
-      const nHs = ui.tester === 'all' ? allCfgs.filter((c) => c.status === 'handshake_only').length : 0;
+      const nHs = !activeTester ? allCfgs.filter((c) => c.status === 'handshake_only').length : 0;
       const nUntested = allCfgs.length - nWork - nHs;
       const hasIPv6 = allCfgs.some((c) => c.category === 'ipv6');
       const hasSingBox = allCfgs.some((c) => c.deploy_target === 'sing-box');
 
       const filteredCfgs = allCfgs.filter((c) => {
         if (ui.filter === 'working') {
-          return ui.tester !== 'all' ? dlabHitsForTester(c, ui.tester) > 0 : c.status === 'working';
+          return activeTester ? dlabHitsForTester(c, activeTester) > 0 : c.status === 'working';
         }
         if (ui.filter === 'sustained') return Boolean(c.sustained);
         if (ui.filter === '3x-ui') return c.deploy_target === '3x-ui';
@@ -8941,15 +9079,31 @@
       const visitorStrip = testers.length
         ? h('div', { class: 'dlab-visitors' },
             h('span', { class: 'small muted' }, 'Testers / ISPs seen:'),
-            testers.map((t) => h('button', {
-              type: 'button',
-              class: 'dlab-chip-btn' + (ui.tester === t.ip ? ' is-active' : ''),
-              title: 'Click to filter results for this tester / ISP',
-              onclick: () => {
-                ui.tester = ui.tester === t.ip ? 'all' : t.ip;
-                renderDirectLabs(dlabSessionsCache);
+            testers.map((t) => {
+              const cls = 'dlab-chip-btn dlab-tester-chip'
+                + (ui.tester === t.key ? ' is-active' : '')
+                + (t.isCDN ? ' is-cdn' : '');
+              const primary = dlabTesterShort(t);
+              const subParts = [];
+              if (t.isCDN) {
+                subParts.push(plural(t.ips.length, 'edge IP'));
+              } else {
+                if (t.label && t.isp) subParts.push(t.isp);
+                if (t.isp || t.label) subParts.push(dlabShortIP(t.ip));
+                if (t.subFetches) subParts.push(`${t.subFetches} sub`);
+              }
+              return h('button', {
+                type: 'button',
+                class: cls,
+                title: dlabTesterTooltip(t),
+                onclick: () => {
+                  ui.tester = ui.tester === t.key ? 'all' : t.key;
+                  renderDirectLabs(dlabSessionsCache);
+                },
               },
-            }, `${dlabTesterDisplay(t)}${t.subFetches ? ` · ${t.subFetches} sub` : ''}`)))
+                h('span', { class: 'dlab-tester-name' }, primary),
+                subParts.length ? h('span', { class: 'dlab-tester-meta' }, subParts.join(' · ')) : null);
+            }))
         : h('p', { class: 'small muted' }, 'No tester has opened the Guest Link or fetched the subscription yet. Results update automatically every 10 seconds.');
 
       // Filter & View bar (Per-ISP selector + filter chips + List/Matrix toggle)
@@ -8961,7 +9115,7 @@
         },
       }, [
         h('option', { value: 'all', selected: ui.tester === 'all' }, `All Testers / ISPs (${testers.length})`),
-        ...testers.map((t) => h('option', { value: t.ip, selected: ui.tester === t.ip }, dlabTesterDisplay(t))),
+        ...testers.map((t) => h('option', { value: t.key, selected: ui.tester === t.key }, dlabTesterDisplay(t))),
       ]);
 
       const chipDefs = [
@@ -9013,7 +9167,7 @@
                 h('th', null, 'Config'),
                 h('th', null, 'Type'),
                 h('th', null, 'Traffic'),
-                ...testers.map((t) => h('th', { class: 'is-col-center', title: t.ip }, dlabTesterShort(t))),
+                ...testers.map((t) => h('th', { class: 'is-col-center', title: dlabTesterTooltip(t) }, dlabTesterShort(t))),
                 h('th', null, 'Deploy'))),
             h('tbody', null,
               filteredCfgs.map((c) => {
@@ -9026,7 +9180,7 @@
                   h('td', null, h('span', { class: 'meta-chip' }, dlabCategoryLabel(c.category))),
                   h('td', null, bwCell),
                   ...testers.map((t) => {
-                    const cnt = dlabHitsForTester(c, t.ip);
+                    const cnt = dlabHitsForTester(c, t);
                     return cnt > 0
                       ? h('td', { class: 'is-cell-ok' }, `✓ ${cnt}`)
                       : h('td', { class: 'is-cell-none' }, '—');
@@ -9037,11 +9191,10 @@
               }))));
       } else {
         const cfgRows = filteredCfgs.map((c) => {
-          const stInfo = dlabConfigStatusPill(c, ui.tester);
-          const ips = Object.keys(c.hits_by_ip || {}).length ? Object.keys(c.hits_by_ip) : (c.unique_ips || []);
-          const ipLabels = ips.slice(0, 3).map((ip) => labelByIP.get(ip) || ip);
-          const ipNote = ipLabels.length
-            ? h('span', { class: 'meta-chip', title: ips.join(', ') }, ipLabels.join(', '))
+          const stInfo = dlabConfigStatusPill(c, activeTester);
+          const ipInfo = dlabConfigIPLabels(c, labelByIP);
+          const ipNote = ipInfo.labels.length
+            ? h('span', { class: 'meta-chip', title: ipInfo.ips.join(', ') }, ipInfo.labels.join(', '))
             : null;
           const isUDPPort = c.category === 'udp-mkcp' || c.protocol === 'hysteria2' || c.protocol === 'tuic';
           return h('div', { class: 'dlab-cfg-row' + stInfo.rowCls },
@@ -9137,13 +9290,12 @@
         return (b.traffic_hits || 0) - (a.traffic_hits || 0);
       });
       const testers = dlabBuildTesters(rep.visitors || [], cfgs);
-      const labelByIP = new Map(testers.map((t) => [t.ip, t.label || t.ip]));
+      const labelByIP = dlabIPMapFromTesters(testers);
       const ended = rep.ended_at ? new Date(rep.ended_at).toLocaleString() : '';
       const workingCfgs = cfgs.filter((c) => c.status === 'working');
       const rows = (workingCfgs.length ? workingCfgs : cfgs.slice(0, 8)).map((c) => {
         const stInfo = dlabConfigStatusPill(c, 'all');
-        const ips = Object.keys(c.hits_by_ip || {}).length ? Object.keys(c.hits_by_ip) : (c.unique_ips || []);
-        const ipLabels = ips.slice(0, 3).map((ip) => labelByIP.get(ip) || ip);
+        const ipInfo = dlabConfigIPLabels(c, labelByIP);
         return h('div', { class: 'dlab-cfg-row' + stInfo.rowCls },
           h('div', { class: 'dlab-cfg-main' },
             h('div', { class: 'dlab-cfg-top' },
@@ -9151,7 +9303,7 @@
               h('strong', null, c.name),
               h('span', { class: 'meta-chip' }, dlabCategoryLabel(c.category)),
               h('span', { class: 'meta-chip mono' }, `:${c.port}`),
-              ipLabels.length ? h('span', { class: 'meta-chip' }, ipLabels.join(', ')) : null),
+              ipInfo.labels.length ? h('span', { class: 'meta-chip', title: ipInfo.ips.join(', ') }, ipInfo.labels.join(', ')) : null),
             h('div', { class: 'dlab-cfg-recipe' }, c.recipe)),
           h('div', { class: 'dlab-cfg-actions' },
             dlabConfigActionButtons(c, { live: false, sessionID: rep.id, includeURI: false, serverID: rep.server_id, serverName: rep.server_name, serverAddr: rep.server_addr })));

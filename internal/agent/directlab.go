@@ -125,14 +125,20 @@ type DirectLabConfigItem struct {
 	Status       string           `json:"status"`
 }
 
-// DirectLabVisitor records a tester who opened the Guest Test Page or fetched
-// the subscription URL.
+// DirectLabVisitor records a tester who opened the Guest Test Page, fetched
+// the subscription URL, or sent traffic through a lab config.
 type DirectLabVisitor struct {
-	IP         string `json:"ip"`
-	Label      string `json:"label,omitempty"`
-	FirstAt    string `json:"first_at"`
-	LastAt     string `json:"last_at"`
-	SubFetches int    `json:"sub_fetches"`
+	IP          string `json:"ip"`
+	Label       string `json:"label,omitempty"`
+	ISP         string `json:"isp,omitempty"`
+	ASN         string `json:"asn,omitempty"`
+	City        string `json:"city,omitempty"`
+	Country     string `json:"country,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	IsCDN       bool   `json:"is_cdn,omitempty"`
+	FirstAt     string `json:"first_at"`
+	LastAt      string `json:"last_at"`
+	SubFetches  int    `json:"sub_fetches"`
 }
 
 // DirectLabStatus is the live snapshot returned by GET /api/directlab/status.
@@ -560,6 +566,33 @@ func xrayUsesMKCPLegacyFinalMask(ver string) bool {
 		patch, _ = strconv.Atoi(parts[2])
 	}
 	return maj > 26 || (maj == 26 && (min > 6 || (min == 6 && patch >= 1)))
+}
+
+// xraySupportsTrustedXFF reports whether the detected xray-core version
+// supports streamSettings.sockopt.trustedXForwardedFor (introduced in v25.12.8)
+// so Cloudflare CDN inbounds log the tester's real IP from X-Forwarded-For
+// instead of Cloudflare's edge proxy IP.
+func xraySupportsTrustedXFF(ver string) bool {
+	if ver == "" {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(ver, "v"), ".")
+	if len(parts) < 2 {
+		return false
+	}
+	maj, _ := strconv.Atoi(parts[0])
+	min, _ := strconv.Atoi(parts[1])
+	patch := 0
+	if len(parts) >= 3 {
+		patch, _ = strconv.Atoi(parts[2])
+	}
+	return maj > 25 || (maj == 25 && (min > 12 || (min == 12 && patch >= 8)))
+}
+
+func labCFTrustedSockopt() map[string]any {
+	return map[string]any{
+		"trustedXForwardedFor": []string{"CF-Connecting-IP", "CF-Ray"},
+	}
 }
 
 func probeDirectLab(confDir string) DirectLabProbeInfo {
@@ -1658,6 +1691,14 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 		} else {
 			directWSSettings = wsSettingsMap
 		}
+		wsStream := map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": wsPath, "acceptProxyProtocol": true}}
+		huStream := map[string]any{"network": "httpupgrade", "security": "none", "httpupgradeSettings": huSettings}
+		vmwsStream := map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": vmwsPath, "acceptProxyProtocol": true}}
+		if isCDN && xraySupportsTrustedXFF(xrayVer) {
+			wsStream["sockopt"] = labCFTrustedSockopt()
+			huStream["sockopt"] = labCFTrustedSockopt()
+			vmwsStream["sockopt"] = labCFTrustedSockopt()
+		}
 		inbounds = append(inbounds,
 			map[string]any{
 				"tag":      cat + "-tls-hub",
@@ -1691,7 +1732,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"port":           pWS,
 				"protocol":       "vless",
 				"settings":       wsSettingsMap,
-				"streamSettings": map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": wsPath, "acceptProxyProtocol": true}},
+				"streamSettings": wsStream,
 			},
 			map[string]any{
 				"tag":            cHU.item.ID,
@@ -1699,7 +1740,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"port":           pHU,
 				"protocol":       "vless",
 				"settings":       map[string]any{"clients": []map[string]any{{"id": uHU, "email": cHU.item.ID}}, "decryption": "none"},
-				"streamSettings": map[string]any{"network": "httpupgrade", "security": "none", "httpupgradeSettings": huSettings},
+				"streamSettings": huStream,
 			},
 			map[string]any{
 				"tag":            cVM.item.ID,
@@ -1707,7 +1748,7 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				"port":           pVMWS,
 				"protocol":       "vmess",
 				"settings":       map[string]any{"clients": []map[string]any{{"id": uVM, "email": cVM.item.ID}}},
-				"streamSettings": map[string]any{"network": "ws", "security": "none", "wsSettings": map[string]any{"path": vmwsPath, "acceptProxyProtocol": true}},
+				"streamSettings": vmwsStream,
 			},
 		)
 		primaryRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pHub), proxyProto: true, hits: hubHits}
@@ -1787,6 +1828,9 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 				} else {
 					ss["splithttpSettings"] = map[string]any{"path": xhttpPath}
 				}
+				if xraySupportsTrustedXFF(xrayVer) {
+					ss["sockopt"] = labCFTrustedSockopt()
+				}
 				tlsXHTTPHubSettings = map[string]any{"clients": xhClients, "decryption": "none"}
 				inbounds = append(inbounds, map[string]any{
 					"tag":            "xhttp-tls-hub",
@@ -1841,22 +1885,26 @@ func StartDirectLab(req DirectLabStartRequest, confDir string) (DirectLabStatus,
 					map[string]any{"clients": []map[string]any{{"id": uGR}}, "decryption": "none"},
 					tlsStreamBase("grpc", []string{"h2"}, "grpcSettings", map[string]any{"serviceName": grpcSvc, "multiMode": false})),
 			})
-			inbounds = append(inbounds, map[string]any{
-				"tag":      cGR.item.ID,
-				"listen":   "127.0.0.1",
-				"port":     pGR,
-				"protocol": "vless",
-				"settings": map[string]any{"clients": []map[string]any{{"id": uGR, "email": cGR.item.ID}}, "decryption": "none"},
-				"streamSettings": map[string]any{
-					"network":      "grpc",
-					"security":     "tls",
-					"grpcSettings": map[string]any{"serviceName": grpcSvc},
-					"tlsSettings": map[string]any{
-						"serverName":   dom,
-						"alpn":         []string{"h2"},
-						"certificates": []map[string]any{{"certificateFile": certFile, "keyFile": keyFile}},
-					},
+			grStream := map[string]any{
+				"network":      "grpc",
+				"security":     "tls",
+				"grpcSettings": map[string]any{"serviceName": grpcSvc},
+				"tlsSettings": map[string]any{
+					"serverName":   dom,
+					"alpn":         []string{"h2"},
+					"certificates": []map[string]any{{"certificateFile": certFile, "keyFile": keyFile}},
 				},
+			}
+			if isCDN && xraySupportsTrustedXFF(xrayVer) {
+				grStream["sockopt"] = labCFTrustedSockopt()
+			}
+			inbounds = append(inbounds, map[string]any{
+				"tag":            cGR.item.ID,
+				"listen":         "127.0.0.1",
+				"port":           pGR,
+				"protocol":       "vless",
+				"settings":       map[string]any{"clients": []map[string]any{{"id": uGR, "email": cGR.item.ID}}, "decryption": "none"},
+				"streamSettings": grStream,
 			})
 			grpcRoutes[dom] = &labSNITarget{addr: "127.0.0.1:" + portLabel(pGR), hits: []*labConfigRuntime{cGR}}
 			numOffset++
@@ -2992,9 +3040,11 @@ func TagDirectLabVisitor(guestToken, clientIP, label string) bool {
 }
 
 func (inst *directLabInstance) recordVisitor(ip, label string, subFetch bool) {
-	ip = strings.TrimSpace(ip)
+	ip = canonicalLabIP(ip)
 	if ip == "" {
 		ip = "unknown"
+	} else {
+		_, _ = lookupOrEnqueueLabGeo(ip)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	inst.mu.Lock()
@@ -3037,7 +3087,7 @@ func (inst *directLabInstance) lookupLocalPeerIP(localPort int) string {
 
 var (
 	xrayAccessEmailRe = regexp.MustCompile(`email:\s*([A-Za-z0-9._-]+)`)
-	xrayAccessFromRe  = regexp.MustCompile(`from\s+(?:tcp:|udp:)?(\[[^\]]+\]|[^:\s]+):([0-9]+)`)
+	xrayAccessFromRe  = regexp.MustCompile(`from\s+(\S+)`)
 )
 
 func (inst *directLabInstance) parseAccessLogLocked() map[string]labLogStat {
@@ -3059,13 +3109,11 @@ func (inst *directLabInstance) parseAccessLogLocked() map[string]labLogStat {
 			id := em[1]
 			cur := out[id]
 			cur.hits++
-			if fm := xrayAccessFromRe.FindStringSubmatch(line); len(fm) == 3 {
-				ip := strings.Trim(fm[1], "[]")
-				if ip == "127.0.0.1" || ip == "::1" {
-					if lport, perr := strconv.Atoi(fm[2]); perr == nil {
-						if realIP := inst.lookupLocalPeerIP(lport); realIP != "" {
-							ip = realIP
-						}
+			if fm := xrayAccessFromRe.FindStringSubmatch(line); len(fm) == 2 {
+				ip, lport := parseXrayFromToken(fm[1])
+				if (ip == "127.0.0.1" || ip == "::1") && lport > 0 {
+					if realIP := canonicalLabIP(inst.lookupLocalPeerIP(lport)); realIP != "" {
+						ip = realIP
 					}
 				}
 				if ip != "" {
@@ -3251,10 +3299,75 @@ func (inst *directLabInstance) snapshotOpts(deployMode string) DirectLabStatus {
 		}
 		items = append(items, it)
 	}
-	visitors := make([]DirectLabVisitor, 0, len(inst.visitors))
+	visitorMap := make(map[string]DirectLabVisitor, len(inst.visitors))
 	for _, v := range inst.visitors {
-		visitors = append(visitors, *v)
+		cp := *v
+		cp.IP = canonicalLabIP(cp.IP)
+		visitorMap[cp.IP] = cp
 	}
+	// Also include every tester IP that hit Xray / sing-box configs directly
+	// (e.g. a tester who fetched /sub over IPv6 and tested TCP/UDP over IPv4)
+	// so every IP gets automatic ISP / ASN / City / Country enrichment.
+	for _, ls := range logStats {
+		for ip := range ls.hitsByIP {
+			cip := canonicalLabIP(ip)
+			if cip != "" {
+				if _, exists := visitorMap[cip]; !exists {
+					visitorMap[cip] = DirectLabVisitor{IP: cip, LastAt: ls.lastHit}
+				}
+			}
+		}
+		for _, ip := range ls.ips {
+			cip := canonicalLabIP(ip)
+			if cip != "" {
+				if _, exists := visitorMap[cip]; !exists {
+					visitorMap[cip] = DirectLabVisitor{IP: cip, LastAt: ls.lastHit}
+				}
+			}
+		}
+	}
+	visitors := make([]DirectLabVisitor, 0, len(visitorMap))
+	for _, v := range visitorMap {
+		if g, ok := lookupOrEnqueueLabGeo(v.IP); ok {
+			v.ISP = g.ISP
+			v.ASN = g.ASN
+			v.City = g.City
+			v.Country = g.Country
+			v.CountryCode = g.CountryCode
+			v.IsCDN = g.IsCDN
+		}
+		visitors = append(visitors, v)
+	}
+	slices.SortFunc(visitors, func(a, b DirectLabVisitor) int {
+		if a.IsCDN != b.IsCDN {
+			if a.IsCDN {
+				return 1
+			}
+			return -1
+		}
+		if a.SubFetches != b.SubFetches {
+			if a.SubFetches > b.SubFetches {
+				return -1
+			}
+			return 1
+		}
+		if (a.Label != "") != (b.Label != "") {
+			if a.Label != "" {
+				return -1
+			}
+			return 1
+		}
+		if a.ISP != b.ISP {
+			if a.ISP == "" {
+				return 1
+			}
+			if b.ISP == "" {
+				return -1
+			}
+			return strings.Compare(a.ISP, b.ISP)
+		}
+		return strings.Compare(a.IP, b.IP)
+	})
 	rem := int(time.Until(inst.expiresAt).Seconds())
 	if rem < 0 {
 		rem = 0
@@ -3409,7 +3522,7 @@ func (inst *directLabInstance) guestHandler() http.Handler {
 			ip := realClientIP(r)
 			inst.recordVisitor(ip, "", false)
 			subURL := buildRequestSubURL(r, inst.guestToken)
-			snap := inst.snapshot()
+			snap := inst.snapshotOpts("")
 			RenderGuestLabPage(w, snap, subURL, ip, r.URL.Query().Get("saved") == "1", prefix)
 			return
 		}
@@ -3476,6 +3589,7 @@ func RenderGuestLabPage(w http.ResponseWriter, snap DirectLabStatus, subURL, cli
 	working := 0
 	sustained := 0
 	fragCount := 0
+	canonClientIP := canonicalLabIP(clientIP)
 	var myWorked []string
 	for _, c := range snap.Configs {
 		if c.Status == "working" {
@@ -3487,7 +3601,7 @@ func RenderGuestLabPage(w http.ResponseWriter, snap DirectLabStatus, subURL, cli
 		if c.Category == "tls-fragment" {
 			fragCount++
 		}
-		if clientIP != "" && (c.HitsByIP[clientIP] > 0 || slices.Contains(c.UniqueIPs, clientIP)) {
+		if canonClientIP != "" && (c.HitsByIP[canonClientIP] > 0 || slices.Contains(c.UniqueIPs, canonClientIP)) {
 			tag := c.Name
 			if c.Sustained {
 				tag += " (Sustained)"
@@ -3500,7 +3614,26 @@ func RenderGuestLabPage(w http.ResponseWriter, snap DirectLabStatus, subURL, cli
 		remMin = 1
 	}
 	escSub := html.EscapeString(subURL)
-	escIP := html.EscapeString(clientIP)
+	escIP := html.EscapeString(canonClientIP)
+	myNetPill := ""
+	for _, v := range snap.Visitors {
+		if canonicalLabIP(v.IP) == canonClientIP && v.ISP != "" && !v.IsCDN {
+			loc := v.City
+			if v.CountryCode != "" {
+				if loc != "" {
+					loc += ", " + v.CountryCode
+				} else {
+					loc = v.CountryCode
+				}
+			}
+			netLabel := v.ISP
+			if loc != "" {
+				netLabel += " · " + loc
+			}
+			myNetPill = fmt.Sprintf(`<span class="pill">Network: %s</span>`, html.EscapeString(netLabel))
+			break
+		}
+	}
 	v2rayNGDeep := "v2rayng://install-config?url=" + url.QueryEscape(subURL)
 	hiddifyDeep := "hiddify://import/" + subURL
 	streisandDeep := "streisand://import/" + subURL
@@ -3576,7 +3709,7 @@ ol{margin:0;padding-left:20px;color:var(--muted);font-size:.9rem}li{margin:4px 0
     <h1>Direct Network Compatibility Test</h1>
     <p>Temporary isolated test session. Turn your <strong>VPN OFF</strong> before testing so your real ISP route is measured.</p>
     <div class="meta">
-      <span class="pill">Your IP: %s</span>
+      <span class="pill">Your IP: %s</span>%s
       <span class="pill">%d configs ready</span>
       <span class="pill ok">%d verified working</span>
       <span class="pill ok">%d sustained (&gt;512 KB)</span>
@@ -3626,7 +3759,7 @@ ol{margin:0;padding-left:20px;color:var(--muted);font-size:.9rem}li{margin:4px 0
 </div>
 </body>
 </html>`,
-		escIP, len(snap.Configs), working, sustained, remMin,
+		escIP, myNetPill, len(snap.Configs), working, sustained, remMin,
 		myProgressCard,
 		savedBanner, html.EscapeString(basePrefix),
 		html.EscapeString(basePrefix), escSub,

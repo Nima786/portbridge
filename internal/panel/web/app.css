@@ -4526,6 +4526,29 @@ button.act-ctrl-btn {
   color: var(--accent);
   border-color: var(--accent-border);
 }
+.dlab-tester-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: .38rem;
+  color: var(--text);
+}
+.dlab-tester-name {
+  font-weight: 650;
+}
+.dlab-tester-meta {
+  font-size: .73rem;
+  font-weight: 500;
+  color: var(--muted);
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+}
+.dlab-tester-chip.is-active .dlab-tester-meta {
+  color: var(--accent);
+  opacity: .88;
+}
+.dlab-tester-chip.is-cdn {
+  border-style: dashed;
+  color: var(--muted);
+}
 .dlab-sustained-badge {
   font-weight: 700;
 }

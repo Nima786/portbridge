@@ -595,7 +595,7 @@ func parseSingBoxLog(logPath string, out map[string]labLogStat) {
 	for sc.Scan() {
 		line := sc.Text()
 		if m := sbConnFromRe.FindStringSubmatch(line); len(m) == 4 {
-			ip := strings.Trim(m[3], "[]")
+			ip := canonicalLabIP(m[3])
 			if ip != "" {
 				connIP[m[1]] = ip
 			}

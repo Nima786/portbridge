@@ -295,7 +295,7 @@ func TestDirectLabLifecycleTelemetryAndCertWipe(t *testing.T) {
 	if len(working) != 4 {
 		t.Fatalf("expected exactly 4 working configs, got %d", len(working))
 	}
-	if len(live.Visitors) != 1 || live.Visitors[0].Label != "Shiraz - MTN" || live.Visitors[0].SubFetches != 2 {
+	if len(live.Visitors) != 3 || live.Visitors[0].IP != "5.120.44.10" || live.Visitors[0].Label != "Shiraz - MTN" || live.Visitors[0].SubFetches != 2 {
 		t.Fatalf("unexpected visitors: %+v", live.Visitors)
 	}
 
@@ -713,5 +713,170 @@ func TestPushInboundTo3XUI(t *testing.T) {
 	}
 	if strings.Contains(streamStr, origPriv) || strings.Contains(streamStr, origPub) {
 		t.Fatalf("expected FreshCreds=true to rotate Reality keypair")
+	}
+}
+
+func TestDirectLabGeoIPEnrichmentAndCloudflareRealIP(t *testing.T) {
+	// 1. Verify Xray from-token parser across IPv4, bracketed/unbracketed IPv6, :0, and bare IPs.
+	cases := []struct {
+		tok      string
+		wantIP   string
+		wantPort int
+	}{
+		{"tcp:163.53.146.21:54321", "163.53.146.21", 54321},
+		{"163.53.146.21:0", "163.53.146.21", 0},
+		{"163.53.146.21", "163.53.146.21", 0},
+		{"[2401:d002:9c04:9400:e5d7:420a:263a:23e8]:0", "2401:d002:9c04:9400:e5d7:420a:263a:23e8", 0},
+		{"tcp:[2401:d002::1]:443", "2401:d002::1", 443},
+		{"2401:d002:9c04:9400:e5d7:420a:263a:23e8:0", "2401:d002:9c04:9400:e5d7:420a:263a:23e8", 0},
+		{"2401:d002:9c04::1", "2401:d002:9c04::1", 0},
+	}
+	for _, tc := range cases {
+		ip, port := parseXrayFromToken(tc.tok)
+		if ip != tc.wantIP || port != tc.wantPort {
+			t.Fatalf("parseXrayFromToken(%q) = (%q, %d), want (%q, %d)", tc.tok, ip, port, tc.wantIP, tc.wantPort)
+		}
+	}
+
+	// 2. Verify Cloudflare edge CIDR detection vs real tester IPs.
+	for _, cfIP := range []string{"162.158.168.156", "104.22.127.4", "172.68.210.70", "108.162.249.34", "2606:4700::1111"} {
+		if !isCloudflareEdgeIP(cfIP) {
+			t.Fatalf("expected %s to be detected as Cloudflare edge IP", cfIP)
+		}
+	}
+	for _, userIP := range []string{"163.53.146.21", "5.120.1.1", "2401:d002:9c04:9400:e5d7:420a:263a:23e8"} {
+		if isCloudflareEdgeIP(userIP) {
+			t.Fatalf("did not expect %s to match Cloudflare edge ranges", userIP)
+		}
+	}
+
+	// 3. Verify Iranian & global ISP normalization.
+	if got := normalizeLabISPName("AS44244", "Iran Cell Service", ""); got != "Irancell (MTN)" {
+		t.Fatalf("AS44244 got %q", got)
+	}
+	if got := normalizeLabISPName("AS197207", "Mobile Communication Company of Iran PLC", ""); got != "MCI (Hamrah-e-Aval)" {
+		t.Fatalf("AS197207 got %q", got)
+	}
+	if got := normalizeLabISPName("AS38195", "SUPERLOOP AUSTRALIA PTY LTD", ""); got != "Superloop Australia" {
+		t.Fatalf("AS38195 got %q", got)
+	}
+
+	// 4. Verify xraySupportsTrustedXFF version gating.
+	if !xraySupportsTrustedXFF("26.10.21") || !xraySupportsTrustedXFF("25.12.8") {
+		t.Fatalf("expected >= 25.12.8 to support trustedXForwardedFor")
+	}
+	if xraySupportsTrustedXFF("25.10.15") || xraySupportsTrustedXFF("1.8.24") || xraySupportsTrustedXFF("") {
+		t.Fatalf("expected < 25.12.8 to skip trustedXForwardedFor")
+	}
+
+	// 5. Verify live lab config includes trustedXForwardedFor on CDN inbounds and
+	//    enriches BOTH guest visitors AND traffic-only IPs with ISP/City/Country.
+	restoreXR := SetLabXrayStartForTest(func(_ context.Context, _, _ string) (*exec.Cmd, error) {
+		return nil, nil
+	})
+	defer restoreXR()
+	directLabMu.Lock()
+	labXrayEnsure = func(_ context.Context, _ string) (string, string, error) {
+		return "xray", "26.10.21", nil
+	}
+	directLabMu.Unlock()
+	defer StopDirectLab()
+
+	labGeoMu.Lock()
+	origHook := labGeoLookupFunc
+	labGeoCache = map[string]labIPGeo{}
+	labGeoPending = map[string]bool{}
+	labGeoLookupFunc = func(_ context.Context, ip string) (labIPGeo, error) {
+		switch ip {
+		case "5.120.1.1":
+			return labIPGeo{ISP: normalizeLabISPName("AS44244", "MTN Irancell", ""), ASN: "AS44244", City: "Tehran", Country: "Iran", CountryCode: "IR"}, nil
+		case "163.53.146.21":
+			return labIPGeo{ISP: "Superloop", ASN: "AS38195", City: "Sydney", Country: "Australia", CountryCode: "AU"}, nil
+		default:
+			return labIPGeo{}, fmt.Errorf("unknown test IP %s", ip)
+		}
+	}
+	labGeoMu.Unlock()
+	t.Cleanup(func() {
+		labGeoMu.Lock()
+		labGeoLookupFunc = origHook
+		labGeoCache = map[string]labIPGeo{}
+		labGeoPending = map[string]bool{}
+		labGeoMu.Unlock()
+	})
+
+	_, err := StartDirectLab(DirectLabStartRequest{
+		SessionID:      "lab_geo01",
+		GuestToken:     "tok_geo01_123456",
+		ServerAddr:     "127.0.0.1",
+		DirectDomain:   "dl-geo.example.com",
+		CDNDomain:      "cf-geo.example.com",
+		TTLSeconds:     1800,
+		IncludeReality: true,
+		IncludeDirect:  true,
+		IncludeCDN:     true,
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("StartDirectLab: %v", err)
+	}
+
+	directLabMu.Lock()
+	inst := activeLab
+	directLabMu.Unlock()
+
+	// Check generated xray.json contains trustedXForwardedFor on CDN inbounds.
+	xrRaw, err := os.ReadFile(filepath.Join(filepath.Dir(inst.accessLog), "xray.json"))
+	if err != nil {
+		t.Fatalf("read xray.json: %v", err)
+	}
+	if !strings.Contains(string(xrRaw), `"trustedXForwardedFor"`) || !strings.Contains(string(xrRaw), `"CF-Connecting-IP"`) {
+		t.Fatalf("expected xray.json to configure sockopt.trustedXForwardedFor for Cloudflare CDN inbounds")
+	}
+
+	// Simulate: 5.120.1.1 fetched subscription, 163.53.146.21 hit Xray directly (including XFF :0 format),
+	// and 162.158.168.156 hit as a Cloudflare edge IP.
+	inst.recordVisitor("5.120.1.1", "", true)
+	fakeLog := "2026/12/05 02:00:01 from tcp:5.120.1.1:0 accepted tcp:1.1.1.1:443 email: c12-cf-cdn-ws\n" +
+		"2026/12/05 02:00:02 from 163.53.146.21:51234 accepted tcp:1.1.1.1:443 email: c01-reality-tcp\n" +
+		"2026/12/05 02:00:03 from 162.158.168.156:44123 accepted tcp:1.1.1.1:443 email: c15-cf-cdn-grpc\n"
+	if err := os.WriteFile(inst.accessLog, []byte(fakeLog), 0o600); err != nil {
+		t.Fatalf("write accessLog: %v", err)
+	}
+
+	// Trigger initial snapshot (enqueues lookups for traffic-only IPs) and wait briefly for background cache fill.
+	_ = GetDirectLabStatusOpts("")
+	deadline := time.Now().Add(2 * time.Second)
+	var snap DirectLabStatus
+	for time.Now().Before(deadline) {
+		snap = GetDirectLabStatusOpts("")
+		var gotIR, gotAU, gotCF bool
+		for _, v := range snap.Visitors {
+			if v.IP == "5.120.1.1" && v.ISP == "Irancell (MTN)" && v.City == "Tehran" && v.CountryCode == "IR" {
+				gotIR = true
+			}
+			if v.IP == "163.53.146.21" && v.ISP == "Superloop" && v.City == "Sydney" && v.CountryCode == "AU" {
+				gotAU = true
+			}
+			if v.IP == "162.158.168.156" && v.IsCDN && v.ASN == "AS13335" {
+				gotCF = true
+			}
+		}
+		if gotIR && gotAU && gotCF {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if len(snap.Visitors) < 3 {
+		t.Fatalf("expected >= 3 enriched visitors, got %+v", snap.Visitors)
+	}
+	// Cloudflare edge IP must be sorted last.
+	if !snap.Visitors[len(snap.Visitors)-1].IsCDN {
+		t.Fatalf("expected CDN proxy visitor sorted last, got %+v", snap.Visitors)
+	}
+	// Check Guest Page renders detected ISP pill.
+	rec := httptest.NewRecorder()
+	RenderGuestLabPage(rec, snap, "https://cf-geo.example.com/lab/tok_geo01_123456/sub", "5.120.1.1", false, "/lab/tok_geo01_123456")
+	if !strings.Contains(rec.Body.String(), "Network: Irancell (MTN) · Tehran, IR") {
+		t.Fatalf("expected guest page to render detected network pill, body snippet: %s", rec.Body.String()[:600])
 	}
 }
