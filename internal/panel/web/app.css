@@ -4559,6 +4559,16 @@ button.act-ctrl-btn {
   border-style: dashed;
   color: var(--muted);
 }
+.dlab-jump-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem;
+  padding: .6rem .85rem;
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
 .dlab-sustained-badge {
   font-weight: 700;
 }

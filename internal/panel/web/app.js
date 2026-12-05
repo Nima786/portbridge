@@ -8973,7 +8973,7 @@
         : Math.max(0, Math.round((Date.parse(s.expires_at) - Date.now()) / 1000));
 
       if (!dlabCardState[s.id]) {
-        dlabCardState[s.id] = { tester: 'all', filter: 'all', view: 'list' };
+        dlabCardState[s.id] = { tester: 'all', filter: 'all', view: 'list', collapsed: false };
       }
       const ui = dlabCardState[s.id];
       if (ui.tester !== 'all' && !dlabTesterByKey(testers, ui.tester)) {
@@ -9046,6 +9046,20 @@
         ? h('div', { class: 'muted small' }, live.notes.join(' '))
         : null;
 
+      const portParts = [];
+      if (live && Array.isArray(live.open_ports) && live.open_ports.length) {
+        portParts.push(`TCP: ${live.open_ports.join(', ')}`);
+      }
+      if (live && Array.isArray(live.open_udp_ports) && live.open_udp_ports.length) {
+        portParts.push(`UDP: ${live.open_udp_ports.join(', ')}`);
+      }
+      if (live && live.port_hop_range) {
+        portParts.push(`UDP Hop: ${live.port_hop_range}`);
+      }
+      const portsBox = portParts.length
+        ? h('div', { class: 'muted small mono' }, `Lab ports (allow in Oracle/AWS/cloud firewall if unreachable): ${portParts.join(' · ')}`)
+        : null;
+
       const guestInput = h('input', { type: 'text', readonly: true, value: guestURL, 'aria-label': 'Guest test page URL' });
       const subInput = h('input', { type: 'text', readonly: true, value: subURL, 'aria-label': 'Subscription URL' });
       const fragSubRow = fragSubURL
@@ -9071,7 +9085,8 @@
               h('button', { type: 'button', onclick: (ev) => copyTextWithButton(subURL, ev.currentTarget, 'Copy Sub Link') }, 'Copy Sub Link'))),
           fragSubRow,
           dnsLine,
-          notesBox),
+          notesBox,
+          portsBox),
         qrSrc
           ? h('div', { class: 'dlab-qr-box' },
               h('img', { src: qrSrc, alt: 'Subscription QR Code', width: '156', height: '156' }),
@@ -9220,12 +9235,21 @@
         ? h('p', { class: 'problem' }, `Status warning: ${entry.error}`)
         : null;
 
-      return h('article', { class: 'card dlab-card', 'data-scroll-anchor': 'dlab:' + s.id },
+      return h('article', { class: 'card dlab-card' + (ui.collapsed ? ' is-collapsed' : ''), 'data-scroll-anchor': 'dlab:' + s.id },
         h('div', { class: 'dlab-head' },
           h('div', null,
             h('h3', null, `Direct Lab — ${s.server_name || s.server_addr}`),
             h('div', { class: 'badges' }, metaBadges)),
           h('div', { class: 'actions' },
+            dlabSessionsCache.length > 1
+              ? h('button', {
+                  type: 'button',
+                  onclick: () => {
+                    ui.collapsed = !ui.collapsed;
+                    renderDirectLabs(dlabSessionsCache);
+                  },
+                }, ui.collapsed ? 'Expand' : 'Collapse')
+              : null,
             h('button', {
               type: 'button',
               title: 'Extend timer by 30 minutes',
@@ -9254,19 +9278,53 @@
               onclick: () => confirmStopDirectLab(s),
             }, 'Stop & Wipe All'))),
         errNote,
-        shareBox,
-        visitorStrip,
-        h('div', { class: 'dlab-score-summary' },
-          h('span', { class: 'badge badge-ok' }, `${nWork} Working`),
-          h('span', { class: 'badge badge-ok' }, `${nSust} Sustained (>512 KB)`),
-          ui.tester === 'all' ? h('span', { class: 'badge' }, `${nHs} Handshake Only`) : null,
-          h('span', { class: 'meta-chip' }, `${nUntested} Untested`),
-          h('span', { class: 'small muted' }, `(${allCfgs.length} total test configs)`)),
-        filterBar,
-        bodyContent);
+        ui.collapsed
+          ? h('div', { class: 'dlab-score-summary' },
+              h('span', { class: 'badge badge-ok' }, `${nWork} Working`),
+              h('span', { class: 'badge badge-ok' }, `${nSust} Sustained (>512 KB)`),
+              h('span', { class: 'meta-chip' }, `${allCfgs.length} configs`),
+              guestURL ? h('a', { class: 'dlab-open-btn', href: guestURL, target: '_blank', rel: 'noopener noreferrer' }, 'Open Guest Link') : null)
+          : [
+              shareBox,
+              visitorStrip,
+              h('div', { class: 'dlab-score-summary' },
+                h('span', { class: 'badge badge-ok' }, `${nWork} Working`),
+                h('span', { class: 'badge badge-ok' }, `${nSust} Sustained (>512 KB)`),
+                ui.tester === 'all' ? h('span', { class: 'badge' }, `${nHs} Handshake Only`) : null,
+                h('span', { class: 'meta-chip' }, `${nUntested} Untested`),
+                h('span', { class: 'small muted' }, `(${allCfgs.length} total test configs)`)),
+              filterBar,
+              bodyContent,
+            ]);
     });
 
-    keepFocus(() => list.replaceChildren(...cards));
+    const jumpBar = dlabSessionsCache.length > 1
+      ? h('div', { class: 'dlab-jump-bar' },
+          h('span', { class: 'small muted' }, `Active Labs (${dlabSessionsCache.length}):`),
+          dlabSessionsCache.map((entry) => {
+            const s = entry.session || {};
+            const live = entry.live || null;
+            const cfgs = (live && Array.isArray(live.configs)) ? live.configs : [];
+            const work = cfgs.filter((c) => c.status === 'working').length;
+            const remSec = live && typeof live.remaining_sec === 'number'
+              ? live.remaining_sec
+              : Math.max(0, Math.round((Date.parse(s.expires_at) - Date.now()) / 1000));
+            return h('button', {
+              type: 'button',
+              class: 'dlab-chip-btn dlab-tester-chip',
+              onclick: () => {
+                if (dlabCardState[s.id]) dlabCardState[s.id].collapsed = false;
+                renderDirectLabs(dlabSessionsCache);
+                const el = list.querySelector(`[data-scroll-anchor="dlab:${CSS.escape(s.id)}"]`);
+                if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              },
+            },
+              h('span', { class: 'dlab-tester-name' }, s.server_name || s.server_addr || 'Lab'),
+              h('span', { class: 'dlab-tester-meta' }, `${work}/${cfgs.length} working · ${dlabFormatRemain(remSec)}`));
+          }))
+      : null;
+
+    keepFocus(() => list.replaceChildren(...(jumpBar ? [jumpBar, ...cards] : cards)));
   }
 
   function renderDirectLabHistory(history) {

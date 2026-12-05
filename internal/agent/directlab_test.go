@@ -880,3 +880,71 @@ func TestDirectLabGeoIPEnrichmentAndCloudflareRealIP(t *testing.T) {
 		t.Fatalf("expected guest page to render detected network pill, body snippet: %s", rec.Body.String()[:600])
 	}
 }
+
+func TestDirectLabFirewalldRuntimeLifecycle(t *testing.T) {
+	origExec := labFirewallExec
+	origLook := labFirewallLookPath
+	t.Cleanup(func() {
+		labFirewallExec = origExec
+		labFirewallLookPath = origLook
+	})
+
+	preExisting := map[string]bool{"443/tcp": true, "80/tcp": true}
+	var added, removed []string
+	labFirewallLookPath = func(bin string) (string, error) {
+		if bin == "firewall-cmd" {
+			return "/usr/bin/firewall-cmd", nil
+		}
+		return "", fmt.Errorf("not found: %s", bin)
+	}
+	labFirewallExec = func(name string, args ...string) (string, error) {
+		if name != "firewall-cmd" || len(args) == 0 {
+			return "", fmt.Errorf("unexpected cmd %s %v", name, args)
+		}
+		for _, a := range args {
+			if a == "--permanent" {
+				t.Fatalf("lab firewalld must be runtime-only, never --permanent: %v", args)
+			}
+		}
+		switch {
+		case args[0] == "--state":
+			return "running", nil
+		case strings.HasPrefix(args[0], "--query-port="):
+			spec := strings.TrimPrefix(args[0], "--query-port=")
+			if preExisting[spec] {
+				return "yes", nil
+			}
+			return "no", fmt.Errorf("exit status 1")
+		case strings.HasPrefix(args[0], "--add-port="):
+			added = append(added, strings.TrimPrefix(args[0], "--add-port="))
+			return "success", nil
+		case strings.HasPrefix(args[0], "--remove-port="):
+			removed = append(removed, strings.TrimPrefix(args[0], "--remove-port="))
+			return "success", nil
+		default:
+			return "", fmt.Errorf("unexpected args: %v", args)
+		}
+	}
+
+	confDir := t.TempDir()
+	labFirewalldOpenSpecs(confDir, "lab_fw1", []string{"443/tcp", "8443/tcp", "2053/tcp", "24500/udp", "31000-31099/udp"})
+	if strings.Join(added, ",") != "8443/tcp,2053/tcp,24500/udp,31000-31099/udp" {
+		t.Fatalf("unexpected firewalld added ports: %v", added)
+	}
+
+	labFirewalldCloseSession(confDir, "lab_fw1")
+	if strings.Join(removed, ",") != "8443/tcp,2053/tcp,24500/udp,31000-31099/udp" {
+		t.Fatalf("unexpected firewalld removed ports: %v", removed)
+	}
+	if _, err := os.Stat(labFirewalldTrackFile(confDir, "lab_fw1")); !os.IsNotExist(err) {
+		t.Fatalf("expected track file to be removed after close")
+	}
+
+	// Verify sweep removes stale crash-leftover runtime ports.
+	added, removed = nil, nil
+	labFirewalldOpenSpecs(confDir, "lab_stale", []string{"2083/tcp", "24510/udp"})
+	labFirewalldSweepAll(confDir)
+	if strings.Join(removed, ",") != "2083/tcp,24510/udp" {
+		t.Fatalf("unexpected firewalld swept ports: %v", removed)
+	}
+}

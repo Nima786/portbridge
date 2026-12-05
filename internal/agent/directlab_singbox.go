@@ -561,14 +561,15 @@ func labFirewallOpenPortHop(confDir, sessionID string, hop *labPortHopRange) {
 	tag := "portbridge-lab:" + sessionID
 	rng := fmt.Sprintf("%d:%d", hop.Start, hop.End)
 	for _, bin := range []string{"iptables", "ip6tables"} {
-		if _, err := exec.LookPath(bin); err != nil {
+		if _, err := labFirewallLookPath(bin); err != nil {
 			continue
 		}
-		_, _ = hostRun(bin, "-w", "5", "-I", "INPUT", "1", "-p", "udp", "--dport", rng,
+		_, _ = labFirewallExec(bin, "-w", "5", "-I", "INPUT", "1", "-p", "udp", "--dport", rng,
 			"-m", "comment", "--comment", tag, "-j", "ACCEPT")
-		_, _ = hostRun(bin, "-w", "5", "-t", "nat", "-I", "PREROUTING", "1", "-p", "udp", "--dport", rng,
+		_, _ = labFirewallExec(bin, "-w", "5", "-t", "nat", "-I", "PREROUTING", "1", "-p", "udp", "--dport", rng,
 			"-m", "comment", "--comment", tag, "-j", "REDIRECT", "--to-ports", strconv.Itoa(hop.Target))
 	}
+	labFirewalldOpenSpecs(confDir, sessionID, []string{fmt.Sprintf("%d-%d/udp", hop.Start, hop.End)})
 }
 
 var (

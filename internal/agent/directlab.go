@@ -664,8 +664,102 @@ func SweepStaleDirectLabs(confDir string) {
 	if _, isReal := hostFor(confDir).(systemHost); !isReal {
 		return
 	}
-	_ = os.RemoveAll("/run/portbridge-lab")
+	// Sweep firewall rules BEFORE removing /run/portbridge-lab so any tracked
+	// runtime firewalld port files inside it can be read and closed cleanly.
 	labFirewallSweepAll(confDir)
+	_ = os.RemoveAll("/run/portbridge-lab")
+}
+
+var (
+	labFirewallExec     = hostRun
+	labFirewallLookPath = exec.LookPath
+)
+
+func labFirewalldRunning() bool {
+	if _, err := labFirewallLookPath("firewall-cmd"); err != nil {
+		return false
+	}
+	out, err := labFirewallExec("firewall-cmd", "--state")
+	return err == nil && strings.EqualFold(strings.TrimSpace(out), "running")
+}
+
+func labFirewalldTrackFile(confDir, sessionID string) string {
+	return filepath.Join(labWorkRoot(confDir), "fw-firewalld-"+sessionID+".txt")
+}
+
+// labFirewalldOpenSpecs opens runtime-only ports in firewalld (never --permanent,
+// so a reboot or firewalld reload always leaves zero trace). Ports already open
+// before the lab started are skipped so stopping the lab never closes existing
+// services (e.g. CyberPanel / OpenLiteSpeed / SSH).
+func labFirewalldOpenSpecs(confDir, sessionID string, specs []string) {
+	if sessionID == "" || len(specs) == 0 || !labFirewalldRunning() {
+		return
+	}
+	var added []string
+	seen := map[string]bool{}
+	for _, spec := range specs {
+		spec = strings.TrimSpace(spec)
+		if spec == "" || seen[spec] {
+			continue
+		}
+		seen[spec] = true
+		if _, err := labFirewallExec("firewall-cmd", "--query-port="+spec); err == nil {
+			continue // already open on this host — do not touch on stop
+		}
+		if _, err := labFirewallExec("firewall-cmd", "--add-port="+spec); err == nil {
+			added = append(added, spec)
+		}
+	}
+	if len(added) == 0 {
+		return
+	}
+	tf := labFirewalldTrackFile(confDir, sessionID)
+	_ = os.MkdirAll(filepath.Dir(tf), 0o700)
+	f, err := os.OpenFile(tf, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	for _, spec := range added {
+		_, _ = fmt.Fprintln(f, spec)
+	}
+}
+
+func labFirewalldRemoveFile(trackFile string) {
+	b, err := os.ReadFile(trackFile)
+	if err != nil {
+		return
+	}
+	_ = os.Remove(trackFile)
+	if !labFirewalldRunning() {
+		return
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(string(b), "\n") {
+		spec := strings.TrimSpace(line)
+		if spec == "" || seen[spec] {
+			continue
+		}
+		seen[spec] = true
+		_, _ = labFirewallExec("firewall-cmd", "--remove-port="+spec)
+	}
+}
+
+func labFirewalldCloseSession(confDir, sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	labFirewalldRemoveFile(labFirewalldTrackFile(confDir, sessionID))
+}
+
+func labFirewalldSweepAll(confDir string) {
+	matches, err := filepath.Glob(filepath.Join(labWorkRoot(confDir), "fw-firewalld-*.txt"))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		labFirewalldRemoveFile(m)
+	}
 }
 
 func labFirewallOpen(confDir, sessionID string, tcpPorts, udpPorts []int) {
@@ -674,18 +768,28 @@ func labFirewallOpen(confDir, sessionID string, tcpPorts, udpPorts []int) {
 	}
 	tag := "portbridge-lab:" + sessionID
 	for _, bin := range []string{"iptables", "ip6tables"} {
-		if _, err := exec.LookPath(bin); err != nil {
+		if _, err := labFirewallLookPath(bin); err != nil {
 			continue
 		}
 		for _, p := range tcpPorts {
-			_, _ = hostRun(bin, "-w", "5", "-I", "INPUT", "1", "-p", "tcp", "--dport", strconv.Itoa(p),
+			_, _ = labFirewallExec(bin, "-w", "5", "-I", "INPUT", "1", "-p", "tcp", "--dport", strconv.Itoa(p),
 				"-m", "comment", "--comment", tag, "-j", "ACCEPT")
 		}
 		for _, p := range udpPorts {
-			_, _ = hostRun(bin, "-w", "5", "-I", "INPUT", "1", "-p", "udp", "--dport", strconv.Itoa(p),
+			_, _ = labFirewallExec(bin, "-w", "5", "-I", "INPUT", "1", "-p", "udp", "--dport", strconv.Itoa(p),
 				"-m", "comment", "--comment", tag, "-j", "ACCEPT")
 		}
 	}
+	// Also open runtime-only ports in firewalld (native nftables table inet firewalld
+	// used by CyberPanel, AlmaLinux, Rocky, Oracle Linux, and Ubuntu firewalld setups).
+	specs := make([]string, 0, len(tcpPorts)+len(udpPorts))
+	for _, p := range tcpPorts {
+		specs = append(specs, fmt.Sprintf("%d/tcp", p))
+	}
+	for _, p := range udpPorts {
+		specs = append(specs, fmt.Sprintf("%d/udp", p))
+	}
+	labFirewalldOpenSpecs(confDir, sessionID, specs)
 }
 
 func labFirewallClose(confDir, sessionID string) {
@@ -693,6 +797,7 @@ func labFirewallClose(confDir, sessionID string) {
 		return
 	}
 	labFirewallDeleteMatching(confDir, "portbridge-lab:"+sessionID)
+	labFirewalldCloseSession(confDir, sessionID)
 }
 
 func labFirewallSweepAll(confDir string) {
@@ -700,6 +805,7 @@ func labFirewallSweepAll(confDir string) {
 		return
 	}
 	labFirewallDeleteMatching(confDir, "portbridge-lab:")
+	labFirewalldSweepAll(confDir)
 }
 
 func labFirewallDeleteMatching(confDir, substr string) {

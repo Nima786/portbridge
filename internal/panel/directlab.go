@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Nima786/portbridge/internal/agent"
@@ -230,29 +231,38 @@ func (p *Panel) handleListDirectLabs(w http.ResponseWriter, r *http.Request, _ a
 		Live    *agent.DirectLabStatus `json:"live,omitempty"`
 		Error   string                 `json:"error,omitempty"`
 	}
-	out := make([]labView, 0, len(sessions))
+	active := make([]DirectLabSession, 0, len(sessions))
 	for _, s := range sessions {
-		if s.CleanupPending {
-			continue
+		if !s.CleanupPending {
+			active = append(active, s)
 		}
-		lv := labView{Session: s}
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		stCode, body, err := p.callServer(ctx, s.ServerID, http.MethodGet, "/api/directlab/status", nil, overviewLimit)
-		cancel()
-		if err != nil {
-			lv.Error = plainAgentError(err)
-		} else if stCode == http.StatusOK {
-			var live agent.DirectLabStatus
-			if jerr := json.Unmarshal(body, &live); jerr == nil {
-				lv.Live = &live
-			}
-		} else if stCode == http.StatusNotFound {
-			lv.Error = "Target server needs PortBridge v0.17.80+ for Direct Config Lab."
-		} else {
-			lv.Error = fmt.Sprintf("agent returned HTTP %d", stCode)
-		}
-		out = append(out, lv)
 	}
+	out := make([]labView, len(active))
+	var wg sync.WaitGroup
+	for i, s := range active {
+		wg.Add(1)
+		go func(idx int, sess DirectLabSession) {
+			defer wg.Done()
+			lv := labView{Session: sess}
+			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			stCode, body, err := p.callServer(ctx, sess.ServerID, http.MethodGet, "/api/directlab/status", nil, overviewLimit)
+			cancel()
+			if err != nil {
+				lv.Error = plainAgentError(err)
+			} else if stCode == http.StatusOK {
+				var live agent.DirectLabStatus
+				if jerr := json.Unmarshal(body, &live); jerr == nil {
+					lv.Live = &live
+				}
+			} else if stCode == http.StatusNotFound {
+				lv.Error = "Target server needs PortBridge v0.17.80+ for Direct Config Lab."
+			} else {
+				lv.Error = fmt.Sprintf("agent returned HTTP %d", stCode)
+			}
+			out[idx] = lv
+		}(i, s)
+	}
+	wg.Wait()
 	history := st.DirectLabHistory
 	if history == nil {
 		history = []DirectLabReport{}
